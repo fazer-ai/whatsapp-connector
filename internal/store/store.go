@@ -477,15 +477,14 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		sid, sid, jid.String()); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
-	// And the people the previous account's client was shown with a name: the next
-	// account's book does not have them, and would clear names it never gave. On the
-	// account and not the device, unlike the rows above: the book is the account's, and
-	// the same account paired again on a new device still has the client that was shown
-	// those names.
+	// And the people another account's client was shown with a name: this account's book
+	// does not have them, and would clear names it never gave. On the account and not the
+	// device, unlike the rows above, and whether or not a mapping is there to compare: the
+	// same account paired again, after a repair that deleted the mapping, still has the
+	// client that was shown them.
 	if _, err := tx.ExecContext(ctx, c.rebind(`
-		DELETE FROM wac_named_contact WHERE sid = ? AND EXISTS (
-			SELECT 1 FROM wac_session_device WHERE sid = ? AND account <> ?)`),
-		sid, sid, jid.User); err != nil {
+		DELETE FROM wac_named_contact WHERE sid = ? AND account <> ?`),
+		sid, jid.User); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
 	// And the files this account sent, whose keys and chats are the previous account's:
@@ -608,6 +607,12 @@ func (c *Container) forget(ctx context.Context, sid string, alsoDesired bool) er
 	if alsoDesired {
 		if err := c.dropDesired(ctx, sid); err != nil {
 			return err
+		}
+		// And the record of what the client was shown, which a repair keeps for the same
+		// account to find again (see wac_named_contact). A session that ends has no client
+		// left to clear a name for.
+		if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
+			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
 		}
 	}
 	// The media parts go with the mapping, by the cascade on wac_media_part rather than
@@ -836,25 +841,29 @@ func (c *Container) migrate(ctx context.Context) error {
 			PRIMARY KEY (sid, kind),
 			FOREIGN KEY (sid) REFERENCES wac_session_device (sid) ON DELETE CASCADE
 		)`,
-		// One row per person this session has published with a saved name and not since as
-		// gone (#440). A full sync rewrites the contact table, and a contact emptied on the
-		// phone while no session was there comes back as a row with no name, which says
-		// nothing: the table holds a row like that for everybody the account has only met.
-		// This is what tells the two apart, so a book can publish `null` for the first.
+		// One row per person a session's client was shown with a saved name and has not since
+		// been told is gone (#440). A full sync rewrites the contact table, and a contact
+		// emptied on the phone while no session was there comes back as a row with no name,
+		// which says nothing: the table holds a row like that for everybody the account has
+		// only met. This is what tells the two apart, so a book can publish `null` for the
+		// first.
 		//
-		// `person` is the number when it is known and the LID otherwise, and a person is
-		// written again under both when both become known. The same foreign key as the own
-		// names above: the record is the pairing's, and a pairing with another account
-		// drops it (in Bind), so the next account's book does not clear the last one's.
+		// The account is part of the key and there is no foreign key to the mapping, unlike
+		// the own names above. A credential repair deletes the mapping and binds the same
+		// account again, and the client that was shown these names is still there: a
+		// cascade would forget them for a name emptied in between. What drops them is the
+		// two endings that do mean another client: a forget that ends the session, and a
+		// bind of another account. A row written for an account after it stopped being the
+		// paired one is refused by the write itself.
 		`CREATE TABLE IF NOT EXISTS wac_named_contact (
 			sid      TEXT   NOT NULL,
-			person   TEXT   NOT NULL,
+			account  TEXT   NOT NULL,
 			phone    TEXT   NOT NULL,
 			lid      TEXT   NOT NULL,
 			named_at BIGINT NOT NULL,
-			PRIMARY KEY (sid, person),
-			FOREIGN KEY (sid) REFERENCES wac_session_device (sid) ON DELETE CASCADE
+			PRIMARY KEY (sid, account, phone, lid)
 		)`,
+		`CREATE INDEX IF NOT EXISTS wac_named_contact_lid ON wac_named_contact (sid, account, lid)`,
 		// One row per attempt at making a group: the intent, written before WhatsApp is
 		// asked, and the group it turned into, written after. The split is what covers the
 		// one effect this connector serves that a second run duplicates instead of

@@ -3,123 +3,120 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
-// NamedContact is a person this session has published with a saved name, by the addresses
-// it knew them under when it did. Either address can be empty, never both.
+// NamedContact is a person a session has published with a saved name, by the addresses it
+// knew them under. Either address can be empty, never both.
 type NamedContact struct {
 	Phone string
 	LID   string
 }
 
-// RememberNamed records people this session has just published with a saved name, so a
-// later book that no longer has them can say their name is gone (#440). A person already
-// recorded under either address is recorded again under the addresses given here, which
-// is how one first seen under one address and later under both stays one person.
+// ErrNotThisAccount is a write to the record of an account the session is no longer
+// paired with: the publish it describes went to that account's client, and the next
+// account's record has no business holding it.
+var ErrNotThisAccount = errors.New("store: the session is not paired with this account")
+
+// namedBatch bounds the rows one statement writes or deletes, well under the parameter
+// limits of both dialects.
+const namedBatch = 200
+
+// PutNamed changes the record of what this session's client was shown with a saved name
+// (#440): the people in drop go, by their exact addresses, and the people in add are
+// written. Both in one transaction, and only while the session is paired with account,
+// which the transaction checks: a write that lost a race with a pairing of another
+// account is refused with ErrNotThisAccount rather than landing in that account's record.
 //
-// Fenced: the record is read by whichever instance owns the session next, and one written
-// by an instance that has lost the session would have the next owner clear a name for a
-// publish that the stream refused.
-func (s *Scoped) RememberNamed(ctx context.Context, people []NamedContact) error {
+// Fenced: the record is read by whichever instance owns the session next.
+func (s *Scoped) PutNamed(ctx context.Context, account string, drop, add []NamedContact) error {
 	if err := s.fence.held(); err != nil {
 		return err
 	}
-	return s.container.rememberNamed(ctx, s.sid, people, time.Now())
+	return s.container.putNamed(ctx, s.sid, account, drop, add, time.Now())
 }
 
-// ForgetNamed drops people whose saved name this session has just published as gone, under
-// either of their addresses.
-//
-// Fenced like the write: a session that lost the account dropping a person would leave the
-// next owner nothing to clear when the name goes.
-func (s *Scoped) ForgetNamed(ctx context.Context, people []NamedContact) error {
-	if err := s.fence.held(); err != nil {
-		return err
+// Named lists the people on account's record, in a fixed order.
+func (s *Scoped) Named(ctx context.Context, account string) ([]NamedContact, error) {
+	return s.container.named(ctx, s.sid, account, "", "")
+}
+
+// NamedUnder lists the people on account's record known by either of these addresses. An
+// empty address matches nobody.
+func (s *Scoped) NamedUnder(ctx context.Context, account, phone, lid string) ([]NamedContact, error) {
+	if phone == "" && lid == "" {
+		return nil, nil
 	}
-	return s.container.forgetNamed(ctx, s.sid, people)
+	return s.container.named(ctx, s.sid, account, phone, lid)
 }
 
-// NamedContacts lists the people this session has published with a saved name and not
-// since as gone, in a fixed order.
-func (s *Scoped) NamedContacts(ctx context.Context) ([]NamedContact, error) {
-	return s.container.namedContacts(ctx, s.sid)
-}
-
-// personKey is the row a person is kept under: the number when it is known, which is the
-// address every reader asks first, and the LID otherwise.
-func personKey(person NamedContact) string {
-	if person.Phone != "" {
-		return person.Phone
-	}
-	return "lid:" + person.LID
-}
-
-func (c *Container) rememberNamed(ctx context.Context, sid string, people []NamedContact, now time.Time) error {
-	if len(people) == 0 {
+func (c *Container) putNamed(ctx context.Context, sid, account string, drop, add []NamedContact, now time.Time) error {
+	if len(drop) == 0 && len(add) == 0 {
 		return nil
 	}
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("store: remember the named contacts of %s: %w", sid, err)
+	if account == "" {
+		return fmt.Errorf("store: the named contacts of %s need an account", sid)
 	}
-	defer func() { _ = tx.Rollback() }()
-	for _, person := range people {
+	for _, person := range add {
 		if person.Phone == "" && person.LID == "" {
 			return fmt.Errorf("store: a named contact of %s needs an address", sid)
 		}
-		if err := forgetPerson(ctx, c, tx, sid, person); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, c.rebind(`
-			INSERT INTO wac_named_contact (sid, person, phone, lid, named_at) VALUES (?, ?, ?, ?, ?)`),
-			sid, personKey(person), person.Phone, person.LID, now.UnixMilli()); err != nil {
-			return fmt.Errorf("store: remember a named contact of %s: %w", sid, err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: remember the named contacts of %s: %w", sid, err)
-	}
-	return nil
-}
-
-func (c *Container) forgetNamed(ctx context.Context, sid string, people []NamedContact) error {
-	if len(people) == 0 {
-		return nil
 	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
+		return fmt.Errorf("store: write the named contacts of %s: %w", sid, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, person := range people {
-		if err := forgetPerson(ctx, c, tx, sid, person); err != nil {
-			return err
+	var paired string
+	err = tx.QueryRowContext(ctx, c.rebind(`SELECT account FROM wac_session_device WHERE sid = ?`), sid).Scan(&paired)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && paired != account) {
+		return fmt.Errorf("store: write the named contacts of %s for %s: %w", sid, account, ErrNotThisAccount)
+	}
+	if err != nil {
+		return fmt.Errorf("store: write the named contacts of %s: %w", sid, err)
+	}
+	for start := 0; start < len(drop); start += namedBatch {
+		batch := drop[start:min(start+namedBatch, len(drop))]
+		match := strings.TrimSuffix(strings.Repeat("(phone = ? AND lid = ?) OR ", len(batch)), " OR ")
+		args := []any{sid, account}
+		for _, person := range batch {
+			args = append(args, person.Phone, person.LID)
+		}
+		if _, err := tx.ExecContext(ctx, c.rebind(
+			`DELETE FROM wac_named_contact WHERE sid = ? AND account = ? AND (`+match+`)`), args...); err != nil {
+			return fmt.Errorf("store: drop named contacts of %s: %w", sid, err)
+		}
+	}
+	for start := 0; start < len(add); start += namedBatch {
+		batch := add[start:min(start+namedBatch, len(add))]
+		rows := strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?, ?), ", len(batch)), ", ")
+		args := make([]any, 0, 5*len(batch))
+		for _, person := range batch {
+			args = append(args, sid, account, person.Phone, person.LID, now.UnixMilli())
+		}
+		if _, err := tx.ExecContext(ctx, c.rebind(`
+			INSERT INTO wac_named_contact (sid, account, phone, lid, named_at) VALUES `+rows+`
+			ON CONFLICT (sid, account, phone, lid) DO NOTHING`), args...); err != nil {
+			return fmt.Errorf("store: record named contacts of %s: %w", sid, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
+		return fmt.Errorf("store: write the named contacts of %s: %w", sid, err)
 	}
 	return nil
 }
 
-// forgetPerson deletes every row that names the person by either address. An empty address
-// matches nothing, so a person known by one address does not take everybody known only by
-// the other with them.
-func forgetPerson(ctx context.Context, c *Container, tx *sql.Tx, sid string, person NamedContact) error {
-	if _, err := tx.ExecContext(ctx, c.rebind(`
-		DELETE FROM wac_named_contact WHERE sid = ? AND (
-			(phone <> '' AND phone = ?) OR (lid <> '' AND lid = ?))`),
-		sid, person.Phone, person.LID); err != nil {
-		return fmt.Errorf("store: forget a named contact of %s: %w", sid, err)
+func (c *Container) named(ctx context.Context, sid, account, phone, lid string) ([]NamedContact, error) {
+	query := `SELECT phone, lid FROM wac_named_contact WHERE sid = ? AND account = ?`
+	args := []any{sid, account}
+	if phone != "" || lid != "" {
+		query += ` AND ((phone <> '' AND phone = ?) OR (lid <> '' AND lid = ?))`
+		args = append(args, phone, lid)
 	}
-	return nil
-}
-
-func (c *Container) namedContacts(ctx context.Context, sid string) ([]NamedContact, error) {
-	rows, err := c.db.QueryContext(ctx,
-		c.rebind(`SELECT phone, lid FROM wac_named_contact WHERE sid = ? ORDER BY person`), sid)
+	rows, err := c.db.QueryContext(ctx, c.rebind(query+` ORDER BY phone, lid`), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: read the named contacts of %s: %w", sid, err)
 	}

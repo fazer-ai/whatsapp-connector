@@ -3,6 +3,7 @@ package whatsmeow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -110,6 +111,8 @@ type contactJob struct {
 	update     contactUpdate
 	// under is the address a change arrived on, whose row whatsmeow wrote it to.
 	under waTypes.JID
+	// account is the account the job is for, whose record its publish goes on (#440).
+	account string
 }
 
 // contactQueue holds the contact changes not yet on the stream, in the order WhatsApp
@@ -162,7 +165,7 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
 	// Taken before the store is touched below, so the change is dated when it was learned
 	// and not after a write that can take as long as the store does.
-	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named), under: event.JID}
+	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named), under: event.JID, account: s.pairedAccount()}
 	s.fileOnBothRows(event, &named, job.generation)
 	s.queueContacts(job)
 }
@@ -274,7 +277,7 @@ func (s *Session) addressBookSynced(event *waEvents.AppStateSyncComplete) {
 	if event.Name != appstate.WAPatchCriticalUnblockLow {
 		return
 	}
-	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true})
+	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount()})
 }
 
 // contactsConnected is the queue's part in a connection coming up: the book on the first
@@ -288,7 +291,7 @@ func (s *Session) contactsConnected() {
 	if !s.contacts.opened && paired {
 		s.contacts.opened = true
 		s.contacts.jobs = append(s.contacts.jobs,
-			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true})
+			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount()})
 	}
 	if s.contacts.running {
 		s.contacts.again = true
@@ -374,14 +377,21 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim) {
 			return false
 		}
-		s.recordNamed(job.generation, []contactUpdate{job.update}, nil)
-		return true
+		reading, done := context.WithTimeout(s.ctx, s.storeLimit)
+		record, err := s.store.NamedUnder(reading, job.account, job.update.Party.Phone, job.update.Party.LID)
+		done()
+		if err != nil {
+			s.log.Warn().Err(err).Msg("could not read whether a published contact was on record")
+			return false
+		}
+		_, ok := s.recordNamed(job.account, record, []contactUpdate{job.update})
+		return ok
 	}
 	book, ok := s.readAddressBook()
 	if !ok {
 		return false
 	}
-	recorded, gone, ok := s.goneFromBook(book)
+	record, gone, departed, ok := s.goneFromBook(job.account, book)
 	if !ok {
 		return false
 	}
@@ -415,7 +425,9 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		settledLater := slices.ContainsFunc(partyKeys(party), func(key string) bool {
 			return slices.ContainsFunc(byKey[key], func(later *protocol.Party) bool { return samePerson(party, later) })
 		})
-		if !settledLater && !inBook(&change.update, shows) {
+		// A clear of somebody the book already clears is in it the way a name is.
+		clearedToo := change.update.SavedName == nil && slices.ContainsFunc(departed, func(gone protocol.Party) bool { return samePerson(party, &gone) })
+		if !settledLater && !clearedToo && !inBook(&change.update, shows) {
 			continue
 		}
 		absorbed[i] = true
@@ -439,100 +451,156 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	s.contacts.jobs = kept
 	s.contacts.mu.Unlock()
 	// The names gone go out last, in the book's own batches: a client that applies the
-	// batches in order has every name the book gives before it clears any.
+	// batches in order has every name the book gives before it clears any. Each batch the
+	// stream takes goes on record before the next is sent, so a book that stops partway
+	// leaves on record what the client was shown up to there.
 	entries := slices.Concat(book, gone)
 	for start := 0; start < len(entries); start += addressBookBatch {
 		batch := entries[start:min(start+addressBookBatch, len(entries))]
 		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, learned, claim) {
 			return false
 		}
+		if record, ok = s.recordNamed(job.account, record, batch); !ok {
+			return false
+		}
 	}
-	s.recordNamed(job.generation, unrecorded(book, recorded), gone)
 	return true
 }
 
-// goneFromBook is a `null` entry for every person this session has published with a name
-// that the book no longer has (#440), beside the people it has on record. A full sync
-// rewrites the contact table, so a contact emptied on the phone while no session was
-// connected comes back with no name and no event, and the record of what was published is
-// the only thing that still knows the client is showing one.
+// goneFromBook is a `null` entry for every person on the account's record that the book no
+// longer has (#440), beside the record it read and the parties those entries clear. A full
+// sync rewrites the contact table, so a contact emptied on the phone while no session was
+// connected comes back with no name and no event, and the record of what the client was
+// shown is the only thing that still knows it is showing one.
 //
-// A person is in the book when the book has an entry under either of their addresses. The
-// record is not readable without a store answering, and a book published without it would
-// leave those names standing, so a failed read keeps the book for the next connection.
-func (s *Session) goneFromBook(book []contactUpdate) (recorded []store.NamedContact, gone []contactUpdate, ok bool) {
-	if _, readable := s.contactStore(); !readable {
-		return nil, nil, true
+// A person is in the book when an entry of it is the same person: one that shares an
+// address and does not disagree on the other. A number now held by somebody else is not
+// them, and their entry names them by the addresses nobody in the book holds, so the clear
+// cannot be read as one for the new holder. The record is not readable without a store
+// answering, and a book published without it would leave those names standing, so a
+// failed read keeps the book for the next connection.
+func (s *Session) goneFromBook(account string, book []contactUpdate) (record []store.NamedContact, gone []contactUpdate, departed []protocol.Party, ok bool) {
+	if _, readable := s.contactStore(); !readable || account == "" {
+		return nil, nil, nil, true
 	}
 	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
-	recorded, err := s.store.NamedContacts(reading)
+	record, err := s.store.Named(reading, account)
 	done()
 	if err != nil {
-		s.log.Warn().Err(err).Msg("could not read which contacts were published with a name")
-		return nil, nil, false
+		s.log.Warn().Err(err).Msg("could not read which contacts the client was shown with a name")
+		return nil, nil, nil, false
 	}
-	shows := make(map[string]bool, 2*len(book))
+	held := make(map[string]bool, 2*len(book))
 	for i := range book {
 		for _, key := range partyKeys(&book[i].Party) {
-			shows[key] = true
+			held[key] = true
 		}
 	}
-	for _, person := range recorded {
-		party := protocol.Party{Phone: person.Phone, LID: person.LID}
-		if slices.ContainsFunc(partyKeys(&party), func(key string) bool { return shows[key] }) {
+	for _, person := range record {
+		party := partyOf(person)
+		if slices.ContainsFunc(book, func(entry contactUpdate) bool { return samePerson(&party, &entry.Party) }) {
 			continue
 		}
-		gone = append(gone, contactUpdate{Party: party})
+		var unambiguous protocol.Party
+		if party.Phone != "" && !held["phone:"+party.Phone] {
+			unambiguous.Phone = party.Phone
+		}
+		if party.LID != "" && !held["lid:"+party.LID] {
+			unambiguous.LID = party.LID
+		}
+		if unambiguous.Phone == "" && unambiguous.LID == "" {
+			// Both addresses are somebody else's in this book, and an entry has to name
+			// somebody. It stays on record for a book that can name them.
+			continue
+		}
+		departed = append(departed, party)
+		gone = append(gone, contactUpdate{Party: unambiguous})
 	}
-	return recorded, gone, true
+	return record, gone, departed, true
 }
 
-// unrecorded is the entries of a book not already on record under the same addresses, so a
-// book read on every connection writes only what changed since the last one.
-func unrecorded(book []contactUpdate, recorded []store.NamedContact) []contactUpdate {
-	have := make(map[store.NamedContact]bool, len(recorded))
-	for _, person := range recorded {
-		have[person] = true
-	}
-	var fresh []contactUpdate
-	for i := range book {
-		if !have[store.NamedContact{Phone: book[i].Party.Phone, LID: book[i].Party.LID}] {
-			fresh = append(fresh, book[i])
-		}
-	}
-	return fresh
+// pairedAccount is the account the session is paired with, by its number, or "" before a
+// pairing: the same key the store binds the session under.
+func (s *Session) pairedAccount() string {
+	phone, _ := s.identity()
+	return phone
 }
 
-// recordNamed writes down what a publish that reached the stream told the client: the
-// people it named, and the people whose name it said is gone. Only for the account the
-// publish was for, since the claim drops a publish for another one without failing it.
-//
-// After the publish rather than before, so a record never says a client was shown what the
-// stream refused. A write that fails is logged and not retried: the publish is done, and the
-// cost is a later book that cannot tell an emptied name from a contact never named.
-func (s *Session) recordNamed(generation uint64, published, gone []contactUpdate) {
-	if s.aliases.learning() != generation {
-		return
+func partyOf(person store.NamedContact) protocol.Party {
+	return protocol.Party{Phone: person.Phone, LID: person.LID}
+}
+
+// recordNamed puts on the account's record what a publish the stream took told the client,
+// given the record as it stood, and returns the record as it stands after. A failed write
+// is reported, so the job is tried again and the record catches up with the publish rather
+// than leaving a name nothing can clear later. A record that is not this account's any more
+// has nothing to catch up with: the publish went to that account's client.
+func (s *Session) recordNamed(account string, record []store.NamedContact, published []contactUpdate) ([]store.NamedContact, bool) {
+	if account == "" {
+		return record, true
 	}
-	var named, cleared []store.NamedContact
-	for _, list := range [][]contactUpdate{published, gone} {
-		for i := range list {
-			person := store.NamedContact{Phone: list[i].Party.Phone, LID: list[i].Party.LID}
-			if list[i].SavedName != nil {
-				named = append(named, person)
-			} else {
-				cleared = append(cleared, person)
-			}
-		}
-	}
+	after := reconcileNamed(record, published)
+	drop, add := diffNamed(record, after)
 	writing, done := context.WithTimeout(s.ctx, s.storeLimit)
 	defer done()
-	if err := s.store.ForgetNamed(writing, cleared); err != nil {
-		s.log.Warn().Err(err).Msg("could not forget the contacts whose name was published as gone")
+	if err := s.store.PutNamed(writing, account, drop, add); err != nil {
+		if errors.Is(err, store.ErrNotThisAccount) {
+			return after, true
+		}
+		s.log.Warn().Err(err).Msg("could not record what the client was shown, keeping the change to try again")
+		return record, false
 	}
-	if err := s.store.RememberNamed(writing, named); err != nil {
-		s.log.Warn().Err(err).Msg("could not record the contacts published with a name")
+	return after, true
+}
+
+// reconcileNamed is the record after these entries, applied in order: a name puts the
+// person on it, under every address the entry and the record know them by together, and a
+// `null` takes them off. A row of somebody else who shares an address stays.
+func reconcileNamed(record []store.NamedContact, entries []contactUpdate) []store.NamedContact {
+	after := slices.Clone(record)
+	for i := range entries {
+		party := entries[i].Party
+		merged := store.NamedContact{Phone: party.Phone, LID: party.LID}
+		after = slices.DeleteFunc(after, func(person store.NamedContact) bool {
+			row := partyOf(person)
+			if !samePerson(&party, &row) {
+				return false
+			}
+			if merged.Phone == "" {
+				merged.Phone = person.Phone
+			}
+			if merged.LID == "" {
+				merged.LID = person.LID
+			}
+			return true
+		})
+		if entries[i].SavedName != nil {
+			after = append(after, merged)
+		}
 	}
+	return after
+}
+
+// diffNamed is what a write has to drop and add to turn one record into the other, so a book
+// read on every connection writes only what changed since the last one.
+func diffNamed(before, after []store.NamedContact) (drop, add []store.NamedContact) {
+	had := make(map[store.NamedContact]bool, len(before))
+	for _, person := range before {
+		had[person] = true
+	}
+	has := make(map[store.NamedContact]bool, len(after))
+	for _, person := range after {
+		if !has[person] && !had[person] {
+			add = append(add, person)
+		}
+		has[person] = true
+	}
+	for _, person := range before {
+		if !has[person] {
+			drop = append(drop, person)
+		}
+	}
+	return drop, add
 }
 
 // readAddressBook is every contact the store holds a saved name for, one entry per person.
