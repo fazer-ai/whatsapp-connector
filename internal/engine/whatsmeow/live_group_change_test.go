@@ -68,7 +68,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 	// somebody else's, sent by the counterpart.
 	target := liveSayTo(t, counterpart, to, "wac group change: the original")
 	received := watchingSubject.awaitMessage(t, target, liveGroupChangeWindow)
-	liveCheckAGroupSender(t, "the message", received, to, theCounterpart, mode)
+	liveCheckAGroupSender(t, "the message", received, to, &theCounterpart, mode)
 
 	// Leg 2: the counterpart corrects it. The correction is a stanza with an id of its
 	// own, and publishing that one instead of the target leaves a client looking for a
@@ -82,7 +82,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 	// the original text also satisfies. The correction is the thing being corrected to, so
 	// it is compared against what the command actually sent.
 	liveCheckTheBody(t, "the correction", string(edited.Payload), corrected)
-	liveCheckAGroupSender(t, "the correction", edited.Payload, to, theCounterpart, mode)
+	liveCheckAGroupSender(t, "the correction", edited.Payload, to, &theCounterpart, mode)
 
 	// Leg 3: the reaction and taking it back, in that order, each awaited before the
 	// next is sent. Waiting for both at once would let one leg's absence be covered by
@@ -95,7 +95,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 	// And which emoji, not merely that there was one: `liveCheckTheReactions` tells the
 	// two legs apart by empty versus non-empty, so any wrong emoji reads as the reaction.
 	liveCheckTheEmoji(t, "the reaction", put.Payload, reacted)
-	liveCheckAGroupSender(t, "the reaction", put.Payload, to, theCounterpart, mode)
+	liveCheckAGroupSender(t, "the reaction", put.Payload, to, &theCounterpart, mode)
 
 	takenID := liveReact(t, counterpart, to, target, "")
 	taken := liveAwaitAbout(t, watchingSubject, protocol.EventMessageReaction,
@@ -105,7 +105,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 	// and nothing makes the second inherit the first's sender: a removal that named
 	// nobody, or named the wrong member, would take a reaction off somebody else's
 	// bubble, and asserting only on `put` would let that through.
-	liveCheckAGroupSender(t, "the reaction being taken back", taken.Payload, to, theCounterpart, mode)
+	liveCheckAGroupSender(t, "the reaction being taken back", taken.Payload, to, &theCounterpart, mode)
 	liveCheckTheEmoji(t, "the reaction being taken back", taken.Payload, "")
 	liveCheckTheReactions(t, []*engine.Emission{put, taken}, target)
 
@@ -115,7 +115,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 	liveRevokeAsAdmin(t, subject, to, target, liveAddressOf(t, counterpartJID))
 	revoked := liveAwaitAbout(t, watchingCounterpart, protocol.EventMessageRevoked,
 		"message_id", target, liveGroupChangeWindow)
-	liveCheckAnAdminDeletion(t, revoked, target, to, theSubject, mode)
+	liveCheckAnAdminDeletion(t, revoked, target, to, &theSubject, mode)
 
 	for name, session := range map[string]*Session{"subject": subject, "counterpart": counterpart} {
 		if state := session.state(); state != "open" {
@@ -128,7 +128,7 @@ func TestLiveGroupMessageChange(t *testing.T) {
 // did send. The two fields it exists for are the ones a direct chat cannot produce.
 func liveCheckAnAdminDeletion(
 	t *testing.T, emission *engine.Emission, target string,
-	in protocol.Address, admin protocol.Party, mode waTypes.AddressingMode,
+	in protocol.Address, admin *protocol.Party, mode waTypes.AddressingMode,
 ) {
 	t.Helper()
 
@@ -168,7 +168,7 @@ func liveCheckAnAdminDeletion(
 // merge two people into one.
 func liveCheckAGroupSender(
 	t *testing.T, what string, payload json.RawMessage,
-	in protocol.Address, who protocol.Party, mode waTypes.AddressingMode,
+	in protocol.Address, who *protocol.Party, mode waTypes.AddressingMode,
 ) {
 	t.Helper()
 

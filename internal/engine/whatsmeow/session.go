@@ -64,9 +64,11 @@ type Session struct {
 	inbox chan pending
 	// ends holds a slot for every end waiting for room off the dispatch (offDispatch and
 	// owePlace).
-	ends   chan struct{}
-	events chan engine.Emission
-	done   chan struct{}
+	ends chan struct{}
+	// contacts is the queue of address-book changes waiting for the stream (#433).
+	contacts contactQueue
+	events   chan engine.Emission
+	done     chan struct{}
 
 	// ctx is the session's own lifetime, cancelled by Close. Every socket the client
 	// dials is dialled under it, so a Close during a handshake tears the dial down
@@ -5231,6 +5233,10 @@ func (s *Session) handle(rawEvent any) bool {
 		// owner's, is finished on a socket that can download it. Nothing else brings it
 		// back: the phone does not announce a dump twice.
 		go s.replayHistory()
+		// The same for a contact change the last connection could not publish, and the
+		// whole book on this session's first connection: the queue that held it did not
+		// survive the previous owner.
+		s.contactsConnected()
 	case *waEvents.KeepAliveTimeout:
 		// The socket is open and the server stopped answering on it. Nobody else is going
 		// to say so for a while: whatsmeow's own patience here is KeepAliveMaxFailTime,
@@ -5485,6 +5491,13 @@ func (s *Session) handle(rawEvent any) bool {
 		if s.isSelf(event.JID) {
 			s.reverify(event.NewBusinessName)
 		}
+	case *waEvents.Contact:
+		// The paired phone saved, renamed or emptied a contact (#433).
+		s.contactChanged(event)
+	case *waEvents.AppStateSyncComplete:
+		// A full sync writes the address book without an event per contact, so its end
+		// is when the book is published.
+		s.addressBookSynced(event)
 	case *waEvents.JoinedGroup:
 		// One of the two group handlers that can withhold an acknowledgement, and for the
 		// same reason as the message path does: this notification is the only place

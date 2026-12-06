@@ -55,6 +55,19 @@ type upstreamDefect struct {
 
 var upstreamDefects = []upstreamDefect{
 	{
+		issue: "fazer-ai/whatsapp-connector#433",
+		file:  "appstate.go",
+		// A mutation that is not a SET dispatches nothing, so a contact the phone removes
+		// from its address book as a REMOVE never reaches contact.updated. PROTOCOL.md says
+		// so, and that sentence is what this entry keeps honest.
+		// The return with it: a pin that dispatched something inside the branch before
+		// returning would keep the condition and fix the limitation.
+		stillThere: []string{"if mutation.Operation != waServerSync.SyncdMutation_SET {\n\t\treturn\n\t}"},
+		enclosing:  "func (cli *Client) dispatchAppState(",
+		what: "an app-state REMOVE mutation being dropped before any event is built, which is " +
+			"why a contact deleted on the phone may never be published as contact.updated",
+	},
+	{
 		issue: "fazer-ai/whatsapp-connector#350",
 		file:  "message.go",
 		// A dump's message secrets that fail to store are logged and dropped, and the dump

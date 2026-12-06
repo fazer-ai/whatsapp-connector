@@ -332,6 +332,11 @@ func TestEverySchemaEnumIsAccountedFor(t *testing.T) {
 		"definitions/command_group_participants_update/properties/action":               true,
 		"definitions/command_group_settings_set/properties/setting":                     true,
 		"definitions/command_group_join_requests_update/properties/action":              true,
+		// Not catalogues but subsets of the media kinds, naming which kinds a field does
+		// not travel with. TestTheSchemaRefusesTheMediaFieldsTheConnectorRefuses, in the
+		// engine, holds them to what the connector refuses on send.
+		"definitions/content_media/allOf/1/if/properties/kind": true,
+		"definitions/content_media/allOf/2/if/properties/kind": true,
 	}
 	// error_code has a comparison of its own, in TestErrorCodesMatchSchema.
 	checked := map[string]bool{"definitions/error_code": true}
