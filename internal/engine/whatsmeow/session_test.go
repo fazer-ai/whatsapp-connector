@@ -1974,6 +1974,19 @@ func TestATerminalTransitionRefusesTheConnectQueuedBehindIt(t *testing.T) {
 // looking at.
 func drain(t *testing.T, session *Session) {
 	t.Helper()
+	drainSeeingTheWorker(t, session, func() {})
+}
+
+// drainSeeingTheWorker is drain with a call each time the stream has gone quiet and the
+// contact worker is still running, which is the instant a drain that only watched the
+// stream would have returned.
+func drainSeeingTheWorker(t *testing.T, session *Session, busy func()) {
+	t.Helper()
+	// The contact worker runs off the dispatch, reading the store the test is about to
+	// change (#448). A quiet stream is not a quiet session until it has stopped. It waits
+	// for each of its events to be settled, and drain settles nothing: a test whose book
+	// has names reads them with contactUpdates instead.
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		select {
 		case _, open := <-session.Events():
@@ -1981,9 +1994,22 @@ func drain(t *testing.T, session *Session) {
 				return
 			}
 		case <-time.After(100 * time.Millisecond):
-			return
+			if !session.contactsRunning() {
+				return
+			}
+			busy()
+			if time.Now().After(deadline) {
+				t.Fatal("the contact worker was still running after drain gave it 10s: " +
+					"a contact.updated drained here was never settled")
+			}
 		}
 	}
+}
+
+func (s *Session) contactsRunning() bool {
+	s.contacts.mu.Lock()
+	defer s.contacts.mu.Unlock()
+	return s.contacts.running
 }
 
 // A logout that never left this process is the commonest way to reach a session
