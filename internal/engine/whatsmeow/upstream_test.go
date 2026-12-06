@@ -64,6 +64,10 @@ var upstreamDefects = []upstreamDefect{
 		// no name. Before that pin the REMOVE was dropped and the contract said so.
 		inOrder: []string{
 			"isContactRemove := mutation.Operation == waServerSync.SyncdMutation_REMOVE && mutation.Index[0] == appstate.IndexContact",
+			// The filter that used to drop every REMOVE has to let this one through: a pin
+			// that restored a SET-only return before the switch keeps the lines below and
+			// dispatches nothing.
+			"if mutation.Operation != waServerSync.SyncdMutation_SET && !isContactRemove {\n\t\treturn\n\t}",
 			"if isContactRemove {\n\t\t\tact = nil\n\t\t}",
 			"eventToDispatch = &events.Contact{JID: jid, Timestamp: ts, Action: act, FromFullSync: fullSync}",
 		},

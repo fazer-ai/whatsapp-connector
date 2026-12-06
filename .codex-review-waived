@@ -605,3 +605,5 @@ internal/engine/whatsmeow/contactbook.go: Use a consistent snapshot when reconci
 internal/engine/whatsmeow/contactbook.go: Preserve live name changes across phone and LID rows  # deferred to #442 (PR#439 r3)
 internal/engine/whatsmeow/addressing.go: Date typing indicators before looking up the saved name  # deferred to #443 (PR#439 r3)
 internal/engine/whatsmeow/contactbook.go: Synchronize tests with the first-connection book read  # PR#439 r3: make check runs the package under -race and stays green; an empty book reads the store once and publishes nothing
+go.mod: Try the next media host before declaring an attachment corrupt  # deferred to #447 (PR#446 r1, r2): upstream ends the host walk on an integrity failure; working around it means rewriting whatsmeow download
+internal/engine/whatsmeow/media_hosts_test.go: Try the next media host before declaring an attachment corrupt  # deferred to #447 (PR#446 r1)
