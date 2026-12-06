@@ -86,6 +86,16 @@ cmd_check() {
 		echo "the copy is derived: put the change in a patch and run make meowcaller" >&2
 		return 1
 	fi
+	# The copy agreeing with its patches says nothing about the connector: a whatsmeow
+	# bump in the root go.mod leaves both sides of that comparison on the old pin.
+	local ours theirs
+	ours=$(cd "$root" && go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)
+	theirs=$(cd "$copy" && go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)
+	if [ "$ours" != "$theirs" ]; then
+		echo "meowcaller: third_party/meowcaller builds against whatsmeow $theirs, the connector against $ours" >&2
+		echo "regenerate the first patch with the connector's pin and run make meowcaller" >&2
+		return 1
+	fi
 	echo "third_party/meowcaller matches $COMMIT plus its patches"
 }
 
