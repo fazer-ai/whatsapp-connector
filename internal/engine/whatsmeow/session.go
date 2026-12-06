@@ -5485,6 +5485,13 @@ func (s *Session) handle(rawEvent any) bool {
 		if s.isSelf(event.JID) {
 			s.reverify(event.NewBusinessName)
 		}
+	case *waEvents.Contact:
+		// The paired phone saved, renamed or emptied a contact (#433).
+		s.contactChanged(event)
+	case *waEvents.AppStateSyncComplete:
+		// A full sync writes the address book without an event per contact, so its end
+		// is when the book is published.
+		s.addressBookSynced(event)
 	case *waEvents.JoinedGroup:
 		// One of the two group handlers that can withhold an acknowledgement, and for the
 		// same reason as the message path does: this notification is the only place

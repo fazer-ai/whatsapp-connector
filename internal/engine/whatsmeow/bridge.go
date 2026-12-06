@@ -256,7 +256,7 @@ func (s *Session) register(id string, live *liveCall, retired *atomic.Bool) bool
 // returns the SDP the `call.offer` carries. Empty when there is no such call or the leg
 // could not be built: the offer is then published without one, and the call is left to
 // ring, which is what a client that cannot answer it sees anyway.
-func (s *Session) offerToBrowser(callID string, creator waTypes.JID, from protocol.Party) string {
+func (s *Session) offerToBrowser(callID string, creator waTypes.JID, from *protocol.Party) string {
 	s.bridge.mu.Lock()
 	live := s.bridge.live[callID]
 	if live != nil {

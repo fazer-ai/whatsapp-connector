@@ -253,22 +253,25 @@ func (s *Session) looking() (context.Context, context.CancelFunc) {
 
 // party names somebody by both of the addresses WhatsApp knows them by, filling in from
 // the mapping whatever the event did not carry.
+//
+// The name the paired phone's address book has for them is filled in last, from both
+// addresses, because the book files a contact under whichever one the phone had (#433).
 func (s *Session) party(ctx context.Context, jids ...waTypes.JID) protocol.Party {
 	s.aliases.observe(ctx, jids...)
 	var named protocol.Party
 	naming(&named, jids...)
-	if named.Phone != "" && named.LID != "" {
-		return named
-	}
 	for _, jid := range jids {
+		if named.Phone != "" && named.LID != "" {
+			break
+		}
 		alt, ok := s.aliases.lookup(s, jid)
 		if !ok {
 			continue
 		}
 		naming(&named, alt)
-		if named.Phone != "" && named.LID != "" {
-			break
-		}
+	}
+	if named.Phone != "" || named.LID != "" {
+		s.savedNameFromStore(ctx, &named)
 	}
 	return named
 }

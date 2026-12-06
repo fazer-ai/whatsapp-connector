@@ -32,6 +32,10 @@ type Party struct {
 	LID          string `json:"lid,omitempty"`
 	PushName     string `json:"push_name,omitempty"`
 	VerifiedName string `json:"verified_name,omitempty"`
+	// SavedName is the name the paired phone's address book has for this party: the full
+	// name, or the first name when that is all the contact was saved with. It is absent
+	// for somebody the address book does not have.
+	SavedName string `json:"saved_name,omitempty"`
 }
 
 // TextContent is a message whose whole body is text.

@@ -416,7 +416,7 @@ func (s *Session) nameFromStore(ctx context.Context, named *protocol.Party) {
 		{Kind: protocol.AddressPhone, ID: named.Phone},
 		{Kind: protocol.AddressLID, ID: named.LID},
 	} {
-		if named.PushName != "" && named.VerifiedName != "" {
+		if named.PushName != "" && named.VerifiedName != "" && named.SavedName != "" {
 			return
 		}
 		if address.ID == "" {
@@ -441,6 +441,9 @@ func (s *Session) nameFromStore(ctx context.Context, named *protocol.Party) {
 		}
 		if named.VerifiedName == "" {
 			named.VerifiedName = contact.BusinessName
+		}
+		if named.SavedName == "" {
+			named.SavedName = savedNameOf(contact.FirstName, contact.FullName)
 		}
 	}
 }

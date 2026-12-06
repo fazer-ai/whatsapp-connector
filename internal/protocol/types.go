@@ -36,6 +36,7 @@ const (
 	EventPresenceUpdate              EventType = "presence.update"
 	EventContactPictureChanged       EventType = "contact.picture_changed"
 	EventContactIdentityChanged      EventType = "contact.identity_changed"
+	EventContactUpdated              EventType = "contact.updated"
 	EventGroupJoined                 EventType = "group.joined"
 	EventGroupUpdated                EventType = "group.updated"
 	EventGroupPictureChanged         EventType = "group.picture_changed"
@@ -136,8 +137,9 @@ var AllEventTypes = []EventType{
 	// session's event handler publishes them now.
 	EventContactPictureChanged,
 	EventContactIdentityChanged,
-	EventGroupJoined,  // produced
-	EventGroupUpdated, // produced
+	EventContactUpdated, // produced
+	EventGroupJoined,    // produced
+	EventGroupUpdated,   // produced
 	EventGroupPictureChanged,
 	EventGroupActivity, // produced
 	EventCallOffer,     // produced
