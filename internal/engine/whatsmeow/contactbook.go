@@ -15,6 +15,7 @@ import (
 
 	"github.com/fazer-ai/whatsapp-connector/internal/engine"
 	"github.com/fazer-ai/whatsapp-connector/internal/protocol"
+	"github.com/fazer-ai/whatsapp-connector/internal/store"
 )
 
 // addressBookBatch is how many contacts one `contact.updated` carries when the whole
@@ -370,9 +371,17 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		if s.overtaken(job) {
 			return true
 		}
-		return s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim)
+		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim) {
+			return false
+		}
+		s.recordNamed(job.generation, []contactUpdate{job.update}, nil)
+		return true
 	}
 	book, ok := s.readAddressBook()
+	if !ok {
+		return false
+	}
+	recorded, gone, ok := s.goneFromBook(book)
 	if !ok {
 		return false
 	}
@@ -429,13 +438,101 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	kept[0].learned = learned
 	s.contacts.jobs = kept
 	s.contacts.mu.Unlock()
-	for start := 0; start < len(book); start += addressBookBatch {
-		batch := book[start:min(start+addressBookBatch, len(book))]
+	// The names gone go out last, in the book's own batches: a client that applies the
+	// batches in order has every name the book gives before it clears any.
+	entries := slices.Concat(book, gone)
+	for start := 0; start < len(entries); start += addressBookBatch {
+		batch := entries[start:min(start+addressBookBatch, len(entries))]
 		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, learned, claim) {
 			return false
 		}
 	}
+	s.recordNamed(job.generation, unrecorded(book, recorded), gone)
 	return true
+}
+
+// goneFromBook is a `null` entry for every person this session has published with a name
+// that the book no longer has (#440), beside the people it has on record. A full sync
+// rewrites the contact table, so a contact emptied on the phone while no session was
+// connected comes back with no name and no event, and the record of what was published is
+// the only thing that still knows the client is showing one.
+//
+// A person is in the book when the book has an entry under either of their addresses. The
+// record is not readable without a store answering, and a book published without it would
+// leave those names standing, so a failed read keeps the book for the next connection.
+func (s *Session) goneFromBook(book []contactUpdate) (recorded []store.NamedContact, gone []contactUpdate, ok bool) {
+	if _, readable := s.contactStore(); !readable {
+		return nil, nil, true
+	}
+	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
+	recorded, err := s.store.NamedContacts(reading)
+	done()
+	if err != nil {
+		s.log.Warn().Err(err).Msg("could not read which contacts were published with a name")
+		return nil, nil, false
+	}
+	shows := make(map[string]bool, 2*len(book))
+	for i := range book {
+		for _, key := range partyKeys(&book[i].Party) {
+			shows[key] = true
+		}
+	}
+	for _, person := range recorded {
+		party := protocol.Party{Phone: person.Phone, LID: person.LID}
+		if slices.ContainsFunc(partyKeys(&party), func(key string) bool { return shows[key] }) {
+			continue
+		}
+		gone = append(gone, contactUpdate{Party: party})
+	}
+	return recorded, gone, true
+}
+
+// unrecorded is the entries of a book not already on record under the same addresses, so a
+// book read on every connection writes only what changed since the last one.
+func unrecorded(book []contactUpdate, recorded []store.NamedContact) []contactUpdate {
+	have := make(map[store.NamedContact]bool, len(recorded))
+	for _, person := range recorded {
+		have[person] = true
+	}
+	var fresh []contactUpdate
+	for i := range book {
+		if !have[store.NamedContact{Phone: book[i].Party.Phone, LID: book[i].Party.LID}] {
+			fresh = append(fresh, book[i])
+		}
+	}
+	return fresh
+}
+
+// recordNamed writes down what a publish that reached the stream told the client: the
+// people it named, and the people whose name it said is gone. Only for the account the
+// publish was for, since the claim drops a publish for another one without failing it.
+//
+// After the publish rather than before, so a record never says a client was shown what the
+// stream refused. A write that fails is logged and not retried: the publish is done, and the
+// cost is a later book that cannot tell an emptied name from a contact never named.
+func (s *Session) recordNamed(generation uint64, published, gone []contactUpdate) {
+	if s.aliases.learning() != generation {
+		return
+	}
+	var named, cleared []store.NamedContact
+	for _, list := range [][]contactUpdate{published, gone} {
+		for i := range list {
+			person := store.NamedContact{Phone: list[i].Party.Phone, LID: list[i].Party.LID}
+			if list[i].SavedName != nil {
+				named = append(named, person)
+			} else {
+				cleared = append(cleared, person)
+			}
+		}
+	}
+	writing, done := context.WithTimeout(s.ctx, s.storeLimit)
+	defer done()
+	if err := s.store.ForgetNamed(writing, cleared); err != nil {
+		s.log.Warn().Err(err).Msg("could not forget the contacts whose name was published as gone")
+	}
+	if err := s.store.RememberNamed(writing, named); err != nil {
+		s.log.Warn().Err(err).Msg("could not record the contacts published with a name")
+	}
 }
 
 // readAddressBook is every contact the store holds a saved name for, one entry per person.

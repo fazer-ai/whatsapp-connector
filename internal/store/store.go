@@ -477,6 +477,17 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		sid, sid, jid.String()); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
+	// And the people the previous account's client was shown with a name: the next
+	// account's book does not have them, and would clear names it never gave. On the
+	// account and not the device, unlike the rows above: the book is the account's, and
+	// the same account paired again on a new device still has the client that was shown
+	// those names.
+	if _, err := tx.ExecContext(ctx, c.rebind(`
+		DELETE FROM wac_named_contact WHERE sid = ? AND EXISTS (
+			SELECT 1 FROM wac_session_device WHERE sid = ? AND account <> ?)`),
+		sid, sid, jid.User); err != nil {
+		return fmt.Errorf("store: bind %s: %w", sid, err)
+	}
 	// And the files this account sent, whose keys and chats are the previous account's:
 	// an edit under the new pairing must not be built out of one of them.
 	if _, err := tx.ExecContext(ctx, c.rebind(`
@@ -823,6 +834,25 @@ func (c *Container) migrate(ctx context.Context) error {
 			held      TEXT   NOT NULL,
 			marked_at BIGINT NOT NULL,
 			PRIMARY KEY (sid, kind),
+			FOREIGN KEY (sid) REFERENCES wac_session_device (sid) ON DELETE CASCADE
+		)`,
+		// One row per person this session has published with a saved name and not since as
+		// gone (#440). A full sync rewrites the contact table, and a contact emptied on the
+		// phone while no session was there comes back as a row with no name, which says
+		// nothing: the table holds a row like that for everybody the account has only met.
+		// This is what tells the two apart, so a book can publish `null` for the first.
+		//
+		// `person` is the number when it is known and the LID otherwise, and a person is
+		// written again under both when both become known. The same foreign key as the own
+		// names above: the record is the pairing's, and a pairing with another account
+		// drops it (in Bind), so the next account's book does not clear the last one's.
+		`CREATE TABLE IF NOT EXISTS wac_named_contact (
+			sid      TEXT   NOT NULL,
+			person   TEXT   NOT NULL,
+			phone    TEXT   NOT NULL,
+			lid      TEXT   NOT NULL,
+			named_at BIGINT NOT NULL,
+			PRIMARY KEY (sid, person),
 			FOREIGN KEY (sid) REFERENCES wac_session_device (sid) ON DELETE CASCADE
 		)`,
 		// One row per attempt at making a group: the intent, written before WhatsApp is
