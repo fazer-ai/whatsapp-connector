@@ -393,10 +393,8 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	// reach.
 	learned := job.learned
 	s.contacts.mu.Lock()
-	kept := supersede(s.contacts.jobs)
-	queued := kept[1:]
-	kept = kept[:1:1]
-	for _, change := range queued {
+	kept := s.contacts.jobs[:1:1]
+	for _, change := range s.contacts.jobs[1:] {
 		// Only this account's: a change of the next one is not in this book's store.
 		if !change.book && change.generation == job.generation && inBook(&change.update, shows) {
 			learned = max(learned, change.learned)
@@ -485,54 +483,6 @@ func partyKeys(named *protocol.Party) []string {
 		keys = append(keys, "lid:"+named.LID)
 	}
 	return keys
-}
-
-// supersede drops each change that a later change of the same person, by number or by LID,
-// replaces. A book names nobody, so it neither replaces anything nor is replaced. A change
-// from an account the session no longer has needs no care here: the worker drops it as it
-// reaches the head whether it is kept or not.
-//
-// Sharing an address is not enough when the two changes name the other one differently: a
-// number handed to somebody else, or a LID seen with a number that is not this one, is two
-// people, and the earlier change is the only word the client gets about the first of them.
-func supersede(jobs []contactJob) []contactJob {
-	// What each later change carried beside the address it shares: the LIDs seen with a
-	// number, and the numbers seen with a LID, "" for a change that carried only the one.
-	withPhone := make(map[string]map[string]bool)
-	withLID := make(map[string]map[string]bool)
-	agrees := func(seen map[string]map[string]bool, address, other string) bool {
-		later, ok := seen[address]
-		return ok && (other == "" || later[""] || later[other])
-	}
-	note := func(seen map[string]map[string]bool, address, other string) {
-		if seen[address] == nil {
-			seen[address] = make(map[string]bool)
-		}
-		seen[address][other] = true
-	}
-	keep := make([]bool, len(jobs))
-	for i := len(jobs) - 1; i >= 0; i-- {
-		party := &jobs[i].update.Party
-		if jobs[i].book {
-			keep[i] = true
-			continue
-		}
-		keep[i] = !(party.Phone != "" && agrees(withPhone, party.Phone, party.LID)) &&
-			!(party.LID != "" && agrees(withLID, party.LID, party.Phone))
-		if party.Phone != "" {
-			note(withPhone, party.Phone, party.LID)
-		}
-		if party.LID != "" {
-			note(withLID, party.LID, party.Phone)
-		}
-	}
-	kept := jobs[:0]
-	for i := range jobs {
-		if keep[i] {
-			kept = append(kept, jobs[i])
-		}
-	}
-	return kept
 }
 
 // inBook is a change the book shows as it left the person: a name, under one of the
