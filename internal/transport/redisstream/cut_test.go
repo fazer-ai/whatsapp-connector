@@ -355,17 +355,25 @@ func (*spendTheWindow) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 	return next
 }
 
-// countReads counts the XREADGROUPs sent, which is how many passes went out.
-type countReads struct{ sent atomic.Int64 }
+// countReads counts the XREADGROUPs sent, which is how many passes went out, and apart
+// from them the ones Redis answered, with entries or with none. A pass whose window ran
+// out before its answer came back went out and was not answered: read runs it again by
+// design (#334), so "went out once" is not what an empty answer promises (#445).
+type countReads struct{ sent, answered atomic.Int64 }
 
 func (*countReads) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *countReads) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "xreadgroup" {
-			h.sent.Add(1)
+		if cmd.Name() != "xreadgroup" {
+			return next(ctx, cmd)
 		}
-		return next(ctx, cmd)
+		h.sent.Add(1)
+		err := next(ctx, cmd)
+		if err == nil || errors.Is(err, redis.Nil) {
+			h.answered.Add(1)
+		}
+		return err
 	}
 }
 
@@ -891,10 +899,59 @@ func TestAnEmptyPassThatWentOutIsNotReadAgain(t *testing.T) {
 		if err != nil || len(delivered) != 0 {
 			t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
 		}
-		if got := reads.sent.Load(); got != 1 {
-			t.Fatalf("an empty pass that went out was read %d times, want once", got)
+		if got := reads.answered.Load(); got != 1 {
+			t.Fatalf("an empty pass Redis answered was read %d times, want once", got)
 		}
 	})
+}
+
+// The machine's half of the same count (#445): a first pass that went out and had its
+// window spent before the answer came back is no answer, and read runs it again. What
+// must not be repeated is the empty answer that follows.
+func TestAnEmptyAnswerAfterASpentPassIsNotReadAgain(t *testing.T) {
+	t.Parallel()
+
+	cutBackends(t, func(t *testing.T, f cutFleet) {
+		streams := f.fleet.streams(t, "inst-a")
+		if _, err := read(t, streams, "s1"); err != nil {
+			t.Fatalf("priming read: %v", err)
+		}
+		reads := &countReads{}
+		f.rdb.AddHook(reads)
+		f.rdb.AddHook(&spendFirstRead{})
+
+		delivered, err := read(t, streams, "s1")
+		if err != nil || len(delivered) != 0 {
+			t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
+		}
+		if got := reads.sent.Load(); got != 2 {
+			t.Fatalf("%d passes went out, want the spent one and the one after it", got)
+		}
+		if got := reads.answered.Load(); got != 1 {
+			t.Fatalf("an empty pass Redis answered was read %d times, want once", got)
+		}
+	})
+}
+
+// spendFirstRead keeps the first XREADGROUP of a pass from coming back until its window is
+// over, the way a loaded machine delivers an answer after the deadline, and lets every
+// later one through.
+type spendFirstRead struct{ spent atomic.Bool }
+
+func (*spendFirstRead) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *spendFirstRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "xreadgroup" && h.spent.CompareAndSwap(false, true) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (*spendFirstRead) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 // And however late the caller gets the CPU back: a pass that went out and found nothing,
