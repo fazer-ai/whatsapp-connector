@@ -710,6 +710,15 @@ type Session struct {
 	// than talking to it.
 	stale bool
 
+	// storeReadable is whether the client this session is on has stores behind its device,
+	// which is when its contact store can be read. A device that has not paired has none:
+	// the fence wraps that nothing in a store that is not nil, and whatsmeow installs the
+	// real ones only when the pairing saves the device -- after it has set the device's
+	// ID, so neither field answers this (#444). Set when a client is adopted, from a device
+	// already saved, and when the pairing reports success, which whatsmeow dispatches on
+	// the pairing's own goroutine after that save.
+	storeReadable bool
+
 	// revoked is the account being gone, which is not the same as stale: stale is a
 	// client nothing works on, and the next connect repairs it by forgetting the device
 	// and rebuilding. Fusing the two would have a connect arriving during a logout run
@@ -1049,6 +1058,9 @@ func (s *Session) adopt(ctx context.Context, client *wm.Client) bool {
 	// recovery stays with the library. Ownership does not: the layer above closes this
 	// session the moment the lease is gone, which is what keeps two instances off one
 	// account.
+	// Read before anything here starts the client: no pairing is running on it yet, so
+	// the device is not being written while it is looked at.
+	readable := client.Store != nil && client.Store.Initialized
 	client.EnableAutoReconnect = true
 	client.PrePairCallback = func(jid waTypes.JID, platform, businessName string) bool {
 		return s.bind(client, jid, platform, businessName)
@@ -1140,6 +1152,7 @@ func (s *Session) adopt(ctx context.Context, client *wm.Client) bool {
 	}
 	s.client = client
 	s.caller = caller
+	s.storeReadable = readable
 	// A mark about the client being replaced describes a drop from a socket this session no
 	// longer holds, and the argument for keeping one otherwise does not survive here: it
 	// rests on whatsmeow announcing its own reconnect, and a client adopted after a logout
@@ -5583,6 +5596,12 @@ func (s *Session) loggedOut(event *waEvents.LoggedOut) {
 }
 
 func (s *Session) paired(event *waEvents.PairSuccess) {
+	// First, so that nothing this publishes is read by a client that still thinks the
+	// device has no stores. Only the current client's handler runs here: a replaced one is
+	// fenced off before the swap.
+	s.mu.Lock()
+	s.storeReadable = true
+	s.mu.Unlock()
 	lid := ""
 	if !event.LID.IsEmpty() {
 		lid = event.LID.User
