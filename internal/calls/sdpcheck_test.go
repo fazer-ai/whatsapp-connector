@@ -102,3 +102,32 @@ func TestACodecNamedInLowerCaseIsStillTheCodec(t *testing.T) {
 		})
 	}
 }
+
+// An answer takes up the offer's audio only on a port other than zero. pion 4.2.29 answers
+// an offer it shares no codec with by rejecting the audio that way, instead of failing.
+func TestAnAnswerThatRejectsTheAudioIsNotATakenCall(t *testing.T) {
+	t.Parallel()
+
+	const head = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+	for _, tc := range []struct {
+		name   string
+		answer string
+		taken  bool
+	}{
+		{name: "audio taken", answer: head + "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=sendrecv\r\n", taken: true},
+		{name: "audio rejected", answer: head + "m=audio 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\n"},
+		{name: "only video taken", answer: head + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n"},
+		{name: "not an sdp", answer: "this is not an sdp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := acceptedAudio(tc.answer)
+			if tc.taken && err != nil {
+				t.Fatalf("an answer that took the audio was refused: %v", err)
+			}
+			if !tc.taken && !errors.Is(err, ErrBadSDP) {
+				t.Fatalf("acceptedAudio = %v, want ErrBadSDP", err)
+			}
+		})
+	}
+}

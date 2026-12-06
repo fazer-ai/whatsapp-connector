@@ -37,6 +37,21 @@ func usableAudio(text string) error {
 
 var errNoAudio = errors.New("it has no audio to carry a voice on")
 
+// acceptedAudio is whether this side's answer took up the offer's audio: a section on a
+// port other than zero, which an answer gives only to a medium it shares a codec for.
+func acceptedAudio(answer string) error {
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(answer); err != nil {
+		return fmt.Errorf("%w: %w", ErrBadSDP, err)
+	}
+	for _, media := range desc.MediaDescriptions {
+		if media.MediaName.Media == "audio" && media.MediaName.Port.Value != 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: it shares no codec with this side, so its audio could only be rejected", ErrBadSDP)
+}
+
 // directionOf is the direction an audio section ends up with: its own, or the session's
 // when it has none, or sendrecv when neither says.
 func directionOf(desc *sdp.SessionDescription, media *sdp.MediaDescription) string {
