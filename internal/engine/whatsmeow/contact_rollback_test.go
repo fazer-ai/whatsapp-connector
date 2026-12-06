@@ -32,30 +32,36 @@ func (w whileRead) GetAllContacts(ctx context.Context) (map[waTypes.JID]waTypes.
 }
 
 // Two renames that arrive while the book is being read are in what it reads, and still in
-// the queue after it. The book shows the newest; the older of the two must not follow it
-// and put the name back before the newer settles it again (#442).
+// the queue after it. The book shows the newest, which stands for both: the older must not
+// follow it and put the name back, and the newer has nothing to add (#442).
 func TestRenamesThatArriveWhileTheBookIsReadDoNotRollItBack(t *testing.T) {
 	t.Parallel()
 
 	session, _ := newTestSession(t, "5511999990001")
+	var clock atomic.Int64
+	clock.Store(1_000)
+	session.wallClock = func() time.Time { return time.UnixMilli(clock.Load()) }
 	drain(t, session)
 	saveContact(t, session, "5511999990101", "", "Ana A")
 	client := session.current()
 	client.Store.Contacts = whileRead{ContactStore: client.Store.Contacts, once: new(sync.Once), during: func() {
+		clock.Store(2_000)
 		renameOnThePhone(t, session, "5511999990101", "Ana B")
+		clock.Store(3_000)
 		renameOnThePhone(t, session, "5511999990101", "Ana C")
 	}}
 
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
-	book := contactUpdates(t, session)
-	if len(book) != 1 || book[0]["saved_name"] != "Ana C" {
+	emission := next(t, session)
+	book := decode(t, emission.Payload)["contacts"].([]any)
+	if len(book) != 1 || book[0].(map[string]any)["saved_name"] != "Ana C" {
 		t.Fatalf("the book published %v, want Ana C, which the store held when it was read", book)
 	}
-	after := contactUpdates(t, session)
-	if len(after) != 1 || after[0]["saved_name"] != "Ana C" {
-		t.Fatalf("after the book came %v, want only the newest rename", after)
+	if emission.At != 3_000 {
+		t.Fatalf("the book is dated %d, want 3000, when the rename it shows was learned", emission.At)
 	}
-	quiet(t, session, "an older rename was published after a newer one")
+	emission.Settle(nil)
+	quiet(t, session, "a rename the book shows was published after it")
 }
 
 // A change the book absorbs was learned after the sync that queued the book, and the book
@@ -442,4 +448,99 @@ func TestARowWrittenForAnotherAccountDoesNotMakeAChangeCurrent(t *testing.T) {
 	if got := savedUnder(t, session, lid); got != "Um" {
 		t.Fatalf("a change the number's row had moved past wrote %q under the LID", got)
 	}
+}
+
+// failingPut refuses writes under one address, the way a store can time out on the write
+// that files a change under the person's other row.
+type failingPut struct {
+	waStore.ContactStore
+	under waTypes.JID
+}
+
+func (f failingPut) PutContactName(ctx context.Context, jid waTypes.JID, first, full string) error {
+	if jid == f.under {
+		return errors.New("the store timed out")
+	}
+	return f.ContactStore.PutContactName(ctx, jid, first, full)
+}
+
+// A clear is never in a book, which lists only who has a name. When the other row still
+// shows the old name to the book -- the write that should have emptied it failed -- the
+// clear is the client's only word that the name is gone, and it follows the book.
+func TestAClearTheBookContradictsIsStillPublished(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	for _, row := range []waTypes.JID{phone, lid} {
+		if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+			t.Fatalf("file %s: %v", row, err)
+		}
+	}
+	knownPair(t, session, phone, lid)
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	client := session.current()
+	client.Store.Contacts = failingPut{ContactStore: client.Store.Contacts, under: phone}
+	if err := client.Store.Contacts.PutContactName(t.Context(), lid, "", ""); err != nil {
+		t.Fatalf("clear the LID: %v", err)
+	}
+	session.handle(&waEvents.Contact{JID: lid})
+	held.Settle(nil)
+
+	var last any = "nothing"
+	for _, contact := range contactUpdates(t, session) { // the book
+		if party, _ := contact["party"].(map[string]any); party["phone"] == phone.User {
+			last = contact["saved_name"]
+		}
+	}
+	if after := contactUpdates(t, session); len(after) == 1 {
+		last = after[0]["saved_name"]
+	}
+	if last != nil {
+		t.Fatalf("the client is left with %v for the contact whose name was cleared", last)
+	}
+}
+
+// A change reported after the store already holds a later one of the same address -- the
+// rest of its patch -- is not published on its own: the later one follows it, and
+// publishing the earlier first would roll the name back after a book already showed the
+// later one.
+func TestAChangeTheStoreMovedPastIsNotPublished(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	saveContact(t, session, "5511999990101", "", "Ana A")
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	jid := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	client := session.current()
+	client.Store.Contacts = whileRead{ContactStore: client.Store.Contacts, once: new(sync.Once), during: func() {
+		// B and C of one patch, both written, and only B reported before the book is read.
+		saveContact(t, session, jid.User, "", "Ana C")
+		session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana B")}})
+	}}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	held.Settle(nil)
+
+	var names []any
+	for _, contact := range contactUpdates(t, session) {
+		if party, _ := contact["party"].(map[string]any); party["phone"] == jid.User {
+			names = append(names, contact["saved_name"])
+		}
+	}
+	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana C")}})
+	for _, contact := range contactUpdates(t, session) {
+		names = append(names, contact["saved_name"])
+	}
+	if len(names) != 2 || names[0] != "Ana C" || names[1] != "Ana C" {
+		t.Fatalf("the client saw %v, want the book's Ana C and the change that brought it", names)
+	}
+	quiet(t, session, "the change the store had moved past was published")
 }

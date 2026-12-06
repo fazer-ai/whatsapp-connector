@@ -107,6 +107,8 @@ type contactJob struct {
 	learned    int64
 	book       bool
 	update     contactUpdate
+	// under is the address a change arrived on, whose row whatsmeow wrote it to.
+	under waTypes.JID
 }
 
 // contactQueue holds the contact changes not yet on the stream, in the order WhatsApp
@@ -159,7 +161,7 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
 	// Taken before the store is touched below, so the change is dated when it was learned
 	// and not after a write that can take as long as the store does.
-	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named)}
+	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named), under: event.JID}
 	s.fileOnBothRows(event, &named, job.generation)
 	s.queueContacts(job)
 }
@@ -365,53 +367,48 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		return true
 	}
 	if !job.book {
+		if s.overtaken(job) {
+			return true
+		}
 		return s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim)
 	}
-	// The changes queued behind the book before it is read are in the store it reads, so
-	// they go: published after it, each would put back a name the book has already moved
-	// past, and the client would see the contact roll back before it settles. The one kind
-	// the book cannot stand for is a name taken away from somebody it does not list, since
-	// it lists only who has a name, and that one stays.
-	s.contacts.mu.Lock()
-	behind := len(s.contacts.jobs)
-	s.contacts.mu.Unlock()
 	book, ok := s.readAddressBook()
 	if !ok {
 		return false
 	}
-	listed := make(map[string]bool, 2*len(book))
+	shows := make(map[string]string, 2*len(book))
 	for i := range book {
 		for _, key := range partyKeys(&book[i].Party) {
-			listed[key] = true
+			shows[key] = *book[i].SavedName
 		}
 	}
-	// What the book stands for is dated by the newest of it: a change it absorbed was
-	// learned after the sync that queued the book, and going out under the book's own time
-	// would date that name earlier than the session knew it.
+	// A change queued behind the book that the book shows, with the name the change gave,
+	// is in it: published after it, it would say again what the book said, and an older one
+	// of the same person would put back a name the book has moved past. Those go, and the
+	// book is dated by the newest of them, since they were learned after the sync that
+	// queued it and going out under the book's own time would date the name earlier than
+	// the session knew it. Any other change stays to be published after the book, because
+	// the book cannot stand for it: a name taken away is never in a book, and a book that
+	// shows another name than the person's last change read a row that change did not
+	// reach.
 	learned := job.learned
 	s.contacts.mu.Lock()
-	kept := s.contacts.jobs[:1:1]
-	for i, queued := range s.contacts.jobs[1:] {
-		// Only this account's: the account can change between the check at the top of
-		// this function and the count above, and a change of the next one is not in this
-		// book's store.
-		if i+1 < behind && !queued.book && queued.generation == job.generation &&
-			!unlistedClear(&queued.update, listed) {
-			learned = max(learned, queued.learned)
+	kept := supersede(s.contacts.jobs)
+	queued := kept[1:]
+	kept = kept[:1:1]
+	for _, change := range queued {
+		// Only this account's: a change of the next one is not in this book's store.
+		if !change.book && change.generation == job.generation && inBook(&change.update, shows) {
+			learned = max(learned, change.learned)
 			continue
 		}
-		kept = append(kept, queued)
+		kept = append(kept, change)
 	}
-	// The count is taken before the read, so changes that arrive while the store is being
-	// read are in the book and still queued after it. Each goes out after the book, which
-	// already shows the newest of them: one followed by a later change of the same person
-	// would put an older name back before that later one settles it again (#442). Only the
-	// last change of each person goes.
 	// Kept on the book as well, so a publish that fails and is tried again on the next
 	// connection goes out under the same date: the changes it absorbed are gone from the
 	// queue by then.
 	kept[0].learned = learned
-	s.contacts.jobs = supersede(kept)
+	s.contacts.jobs = kept
 	s.contacts.mu.Unlock()
 	for start := 0; start < len(book); start += addressBookBatch {
 		batch := book[start:min(start+addressBookBatch, len(book))]
@@ -499,11 +496,35 @@ func partyKeys(named *protocol.Party) []string {
 // number handed to somebody else, or a LID seen with a number that is not this one, is two
 // people, and the earlier change is the only word the client gets about the first of them.
 func supersede(jobs []contactJob) []contactJob {
+	// What each later change carried beside the address it shares: the LIDs seen with a
+	// number, and the numbers seen with a LID, "" for a change that carried only the one.
+	withPhone := make(map[string]map[string]bool)
+	withLID := make(map[string]map[string]bool)
+	agrees := func(seen map[string]map[string]bool, address, other string) bool {
+		later, ok := seen[address]
+		return ok && (other == "" || later[""] || later[other])
+	}
+	note := func(seen map[string]map[string]bool, address, other string) {
+		if seen[address] == nil {
+			seen[address] = make(map[string]bool)
+		}
+		seen[address][other] = true
+	}
 	keep := make([]bool, len(jobs))
-	for i := range jobs {
-		keep[i] = !slices.ContainsFunc(jobs[i+1:], func(later contactJob) bool {
-			return samePerson(&jobs[i].update.Party, &later.update.Party)
-		})
+	for i := len(jobs) - 1; i >= 0; i-- {
+		party := &jobs[i].update.Party
+		if jobs[i].book {
+			keep[i] = true
+			continue
+		}
+		keep[i] = !(party.Phone != "" && agrees(withPhone, party.Phone, party.LID)) &&
+			!(party.LID != "" && agrees(withLID, party.LID, party.Phone))
+		if party.Phone != "" {
+			note(withPhone, party.Phone, party.LID)
+		}
+		if party.LID != "" {
+			note(withLID, party.LID, party.Phone)
+		}
 	}
 	kept := jobs[:0]
 	for i := range jobs {
@@ -514,28 +535,41 @@ func supersede(jobs []contactJob) []contactJob {
 	return kept
 }
 
-// samePerson is two parties that share an address and do not disagree on the other.
-func samePerson(a, b *protocol.Party) bool {
-	samePhone := a.Phone != "" && a.Phone == b.Phone
-	sameLID := a.LID != "" && a.LID == b.LID
-	if !samePhone && !sameLID {
-		return false
-	}
-	differ := func(x, y string) bool { return x != "" && y != "" && x != y }
-	return !differ(a.Phone, b.Phone) && !differ(a.LID, b.LID)
-}
-
-// unlistedClear is a change that took a name away from somebody a book does not list.
-func unlistedClear(update *contactUpdate, listed map[string]bool) bool {
-	if update.SavedName != nil {
+// inBook is a change the book shows as it left the person: a name, under one of the
+// person's addresses.
+func inBook(update *contactUpdate, shows map[string]string) bool {
+	if update.SavedName == nil {
 		return false
 	}
 	for _, key := range partyKeys(&update.Party) {
-		if listed[key] {
-			return false
+		if name, listed := shows[key]; listed && name == *update.SavedName {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// overtaken is a change whose own row in the store holds another name by the time it is
+// published. whatsmeow writes every change of a patch before it reports the first, so that
+// is a later change of the same address, reported after this one and queued behind it:
+// published first, this one would show the client a name the person no longer has. A store
+// that does not answer publishes the change as it is.
+func (s *Session) overtaken(job *contactJob) bool {
+	contacts, readable := s.contactStore()
+	if !readable || job.under.IsEmpty() {
+		return false
+	}
+	ctx, done := context.WithTimeout(s.ctx, s.storeLimit)
+	defer done()
+	row, err := contacts.GetContact(ctx, job.under)
+	if err != nil {
+		return false
+	}
+	said := ""
+	if job.update.SavedName != nil {
+		said = *job.update.SavedName
+	}
+	return savedNameOf(row.FirstName, row.FullName) != said
 }
 
 func updateOf(named *protocol.Party) contactUpdate {

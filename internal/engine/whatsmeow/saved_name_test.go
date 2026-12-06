@@ -188,6 +188,7 @@ func TestARenameNamesBothAddressesTheActionCarries(t *testing.T) {
 
 	session, _ := newTestSession(t, "5511999990001")
 	drain(t, session)
+	saveContact(t, session, "5511999990103", "", "Carla")
 	session.handle(&waEvents.Contact{
 		JID: waTypes.NewJID("5511999990103", waTypes.DefaultUserServer),
 		Action: &waSyncAction.ContactAction{
@@ -268,6 +269,7 @@ func TestAContactLeftWithNoNameIsPublishedWithNoName(t *testing.T) {
 	session, _ := newTestSession(t, "5511999990001")
 	drain(t, session)
 	saveContact(t, session, "5511999990101", "Ana", "Ana Compras")
+	saveContact(t, session, "5511999990101", "", "")
 	session.handle(&waEvents.Contact{
 		JID:    waTypes.NewJID("5511999990101", waTypes.DefaultUserServer),
 		Action: &waSyncAction.ContactAction{FirstName: proto.String(""), FullName: proto.String("")},
@@ -337,6 +339,7 @@ func TestAContactChangeTheStreamRefusedIsPublishedOnTheNextConnection(t *testing
 	session, _ := newTestSession(t, "5511999990001")
 	drain(t, session)
 	jid := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	saveContact(t, session, jid.User, "", "Ana Compras")
 	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")}})
 	settledUpdates(t, session, errors.New("the stream is down"))
 	quiet(t, session, "a refused change is not retried until there is a connection to try on")
@@ -369,10 +372,12 @@ func TestContactChangesReachTheStreamInTheOrderThePhoneMadeThem(t *testing.T) {
 	session, _ := newTestSession(t, "5511999990001")
 	drain(t, session)
 	jid := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	saveContact(t, session, jid.User, "", "Ana Compras")
 	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")}})
+	first := next(t, session)
+	saveContact(t, session, jid.User, "", "")
 	session.handle(&waEvents.Contact{JID: jid})
 
-	first := next(t, session)
 	quiet(t, session, "the clear was handed over before the rename was settled")
 	first.Settle(nil)
 	contacts := contactUpdates(t, session)
@@ -425,6 +430,7 @@ func TestAContactChangeFromThePreviousAccountIsNotWritten(t *testing.T) {
 
 	session, _ := newTestSession(t, "5511999990001")
 	drain(t, session)
+	saveContact(t, session, "5511999990101", "", "Ana Compras")
 	session.handle(&waEvents.Contact{
 		JID:    waTypes.NewJID("5511999990101", waTypes.DefaultUserServer),
 		Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")},

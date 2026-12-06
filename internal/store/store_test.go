@@ -1577,3 +1577,52 @@ func TestAnOlderStoreResumesItsSessionsWithoutGroups(t *testing.T) {
 		t.Fatalf("an upgrade resumes a session through %q, which its client never asked for", wanted[0].Proxy)
 	}
 }
+
+// whatsmeow's GetContact copies the cached entry after releasing the cache's lock, and a
+// write updates that entry in place, so a session reading a contact while the dispatch
+// files a change raced on the entry's strings. The fenced store holds both ends.
+func TestAContactReadDoesNotRaceAWrite(t *testing.T) {
+	t.Parallel()
+	container := open(t)
+
+	fence := store.NewFence(func() bool { return true })
+	device := store.Fenced(container.Devices().NewDevice(), fence)
+	jid := types.NewJID("5511999990001", types.DefaultUserServer)
+	jid.Device = 1
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details:             make([]byte, 32),
+		AccountSignature:    make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32),
+		DeviceSignature:     make([]byte, 64),
+	}
+	if err := device.Save(t.Context()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	contact := types.NewJID("5511999990101", types.DefaultUserServer)
+	if err := device.Contacts.PutContactName(t.Context(), contact, "", "Ana"); err != nil {
+		t.Fatalf("file the contact: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			if err := device.Contacts.PutContactName(t.Context(), contact, "", fmt.Sprintf("Ana %d", i)); err != nil {
+				t.Errorf("file the contact: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			if _, err := device.Contacts.GetContact(t.Context(), contact); err != nil {
+				t.Errorf("read the contact: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
