@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/appstate"
+	waStore "go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
 	waEvents "go.mau.fi/whatsmeow/types/events"
 
@@ -44,6 +45,17 @@ func savedNameOf(first, full string) string {
 	return first
 }
 
+// contactStore is the contact store of the client this session is on, and whether there is
+// one to read. Asked of the session rather than of the device: see storeReadable.
+func (s *Session) contactStore() (waStore.ContactStore, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.storeReadable || s.client == nil || s.client.Store == nil || s.client.Store.Contacts == nil {
+		return nil, false
+	}
+	return s.client.Store.Contacts, true
+}
+
 // savedNameFromStore fills in the name the address book has for a party, asking both of
 // its addresses. A store that will not answer leaves the party without it: the name is an
 // annotation, and nothing that names a party fails for want of one.
@@ -52,11 +64,10 @@ func savedNameOf(first, full string) string {
 // deadline at all: a group creation renders the group it made with the command's own, and
 // a store stalled at that moment would hold the account's executor for good.
 func (s *Session) savedNameFromStore(ctx context.Context, named *protocol.Party) {
-	client := s.current()
-	// An unpaired device has no store behind its contacts until the pairing saves it, and
-	// the fence wraps that nothing in something that is not nil. A logout rebuilds the
-	// client under a party being named, so this is reachable, and the answer is no name.
-	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
+	// A logout rebuilds the client under a party being named, so a device with no stores
+	// is reachable here, and the answer is no name.
+	contacts, readable := s.contactStore()
+	if !readable {
 		return
 	}
 	ctx, done := context.WithTimeout(ctx, s.storeLimit)
@@ -74,7 +85,7 @@ func (s *Session) savedNameFromStore(ctx context.Context, named *protocol.Party)
 		}
 		// whatsmeow keeps every contact it has read in memory, a miss included, so this
 		// is a store round trip the first time a party is named and not after.
-		contact, err := client.Store.Contacts.GetContact(ctx, jid)
+		contact, err := contacts.GetContact(ctx, jid)
 		if err != nil {
 			s.log.Debug().Err(err).Str("kind", string(address.Kind)).
 				Msg("could not read the saved name for a party")
@@ -166,8 +177,7 @@ func (s *Session) contactsConnected() {
 	// A device that has not paired yet has no store behind it to read a book from, and
 	// whatsmeow installs one when the pairing saves it. The first connection that counts
 	// is the first one with an account.
-	client := s.current()
-	paired := client != nil && client.Store != nil && client.Store.ID != nil
+	_, paired := s.contactStore()
 	s.contacts.mu.Lock()
 	if !s.contacts.opened && paired {
 		s.contacts.opened = true
@@ -297,13 +307,13 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 
 // readAddressBook is every contact the store holds a saved name for, one entry per person.
 func (s *Session) readAddressBook() ([]contactUpdate, bool) {
-	client := s.current()
-	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
+	contacts, readable := s.contactStore()
+	if !readable {
 		// No account, so no book: the claim drops whatever would have been published.
 		return nil, true
 	}
 	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
-	all, err := client.Store.Contacts.GetAllContacts(reading)
+	all, err := contacts.GetAllContacts(reading)
 	done()
 	if err != nil {
 		s.log.Warn().Err(err).Msg("could not read the address book a full sync wrote")
