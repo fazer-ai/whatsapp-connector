@@ -250,7 +250,7 @@
           }
         },
         "list_label": { "type": ["string", "null"],
-          "description": "what the button that opens the list says, as the sender wrote it; on a list, and on an interactive card whose list is a single select. Absent when the sender wrote none (#429)" },
+          "description": "what the button that opens the list says, as the sender wrote it; on a list, and on an interactive card, the first single select's. Absent when the sender wrote none (#429)" },
         "product": {
           "description": "The catalog product a card of kind product is, the kind a product sent on its own arrives as. Present, possibly empty, on every such card (#426).",
           "oneOf": [{ "$ref": "#/definitions/product" }, { "type": "null" }]

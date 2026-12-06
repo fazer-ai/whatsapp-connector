@@ -103,8 +103,12 @@ func interactiveCard(interactive *waE2E.InteractiveMessage) card {
 	content.Title = header.GetTitle()
 	content.Body = interactive.GetBody().GetText()
 	content.Footer = interactive.GetFooter().GetText()
+	selected := false
 	for _, button := range interactive.GetNativeFlowMessage().GetButtons() {
-		if content.ListLabel == "" && button.GetName() == "single_select" {
+		// The card has room for one label, and it is the first select's: taking a later
+		// one when the first has none would put the second button's words on the first.
+		if !selected && button.GetName() == "single_select" {
+			selected = true
 			content.ListLabel = selectLabel(button)
 		}
 		for _, rendered := range nativeFlowButtons(button) {

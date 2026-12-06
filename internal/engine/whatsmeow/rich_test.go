@@ -187,6 +187,21 @@ func TestACardIsPublishedWithEveryPartAnAgentReads(t *testing.T) {
 			text: "Escolha o turno", buttons: []button{{"text": "09:00"}, {"text": "14:00"}}, listLabel: "Manhã",
 		},
 		{
+			// And the other way round: a first select with no title leaves the card with
+			// none, rather than the second select's label on the first button.
+			name: "an interactive card whose first list has no title", kind: "interactive",
+			body: &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+				Body: &waE2E.InteractiveMessage_Body{Text: proto.String("Escolha o turno")},
+				InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+						{Name: proto.String("single_select"), ButtonParamsJSON: proto.String(`{"sections":[{"rows":[{"title":"09:00"}]}]}`)},
+						{Name: proto.String("single_select"), ButtonParamsJSON: proto.String(`{"title":"Tarde","sections":[{"rows":[{"title":"14:00"}]}]}`)},
+					},
+				}},
+			}},
+			text: "Escolha o turno", buttons: []button{{"text": "09:00"}, {"text": "14:00"}},
+		},
+		{
 			// The interactive list's label is the select's title, and one without a title
 			// has none to publish.
 			name: "an interactive list with no title", kind: "interactive",
