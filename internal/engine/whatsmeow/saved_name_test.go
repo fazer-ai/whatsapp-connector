@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -693,12 +694,12 @@ func TestDrainWaitsForTheFirstBookRead(t *testing.T) {
 	release := make(chan struct{})
 	var done atomic.Bool
 	client.Store.Contacts = slowBook{ContactStore: client.Store.Contacts, release: release, done: &done}
-	// Longer than the quiet period drain waits on the stream, so a drain that only watches
-	// the stream returns while the read is still held.
-	time.AfterFunc(400*time.Millisecond, func() { close(release) })
 
+	// The read is held until drain has gone quiet on the stream with the worker still in
+	// it, which is when a drain that only watched the stream returned. No clock decides it.
 	session.handle(&waEvents.Connected{})
-	drain(t, session)
+	var once sync.Once
+	drainSeeingTheWorker(t, session, func() { once.Do(func() { close(release) }) })
 
 	if !done.Load() {
 		t.Fatal("drain returned while the first book read was still running")
