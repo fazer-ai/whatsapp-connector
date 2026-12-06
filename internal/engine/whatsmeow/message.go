@@ -178,16 +178,20 @@ func withBody(message *protocol.InboundMessage, event *waEvents.Message, render 
 
 // openAssociated takes out the message WhatsApp wrapped in `associatedChildMessage`, which
 // is how it sends each item of an album and the HD copy of a photo or video, and says what
-// the wrapper tied it to (#438). whatsmeow's own unwrapping does not open this one, and
+// the message is tied to (#438). whatsmeow's own unwrapping does not open this one, and
 // left closed it has no arm a renderer knows: every album item and every HD copy went out
 // as a placeholder.
+//
+// The tie is read whether or not there was a wrapper to open: a photo of an album can also
+// arrive on its own, with the association on the message itself.
 //
 // A copy of the event, because the event is whatsmeow's, and what it carries is read again
 // by whatever handles it next.
 func openAssociated(event *waEvents.Message) (*waEvents.Message, *protocol.Association) {
+	outer := event.Message.GetMessageContextInfo().GetMessageAssociation()
 	inner := event.Message.GetAssociatedChildMessage().GetMessage()
 	if inner == nil {
-		return event, nil
+		return event, associationOf(outer)
 	}
 	opened := *event
 	opened.Message = inner
@@ -195,7 +199,7 @@ func openAssociated(event *waEvents.Message) (*waEvents.Message, *protocol.Assoc
 	// both are a message's context and nothing says it could not be there.
 	tie := inner.GetMessageContextInfo().GetMessageAssociation()
 	if tie == nil {
-		tie = event.Message.GetMessageContextInfo().GetMessageAssociation()
+		tie = outer
 	}
 	return &opened, associationOf(tie)
 }
@@ -203,6 +207,10 @@ func openAssociated(event *waEvents.Message) (*waEvents.Message, *protocol.Assoc
 // associationOf is the contract's reading of a WhatsApp association: the two kinds a
 // client acts on, with the message they point at. Any other kind, or one that names no
 // message, is no association to publish, and the message goes out as it would alone.
+//
+// HEVC_VIDEO_DUAL_UPLOAD is one of the others on purpose. It is the same video in another
+// encoding, not a better copy, and one a browser may not play: a client told to put it in
+// place of the standard copy would trade a video it can show for one it cannot.
 func associationOf(tie *waE2E.MessageAssociation) *protocol.Association {
 	parent := tie.GetParentMessageKey().GetID()
 	if parent == "" {
@@ -214,7 +222,6 @@ func associationOf(tie *waE2E.MessageAssociation) *protocol.Association {
 		kind = protocol.AssociationAlbumItem
 	case waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD,
 		waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD,
-		waE2E.MessageAssociation_HEVC_VIDEO_DUAL_UPLOAD,
 		waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD,
 		waE2E.MessageAssociation_ORIGINAL_IMAGE_DUAL_UPLOAD,
 		waE2E.MessageAssociation_ORIGINAL_VIDEO_DUAL_UPLOAD:

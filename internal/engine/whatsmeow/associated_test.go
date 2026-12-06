@@ -70,7 +70,7 @@ func TestAnAlbumItemOrAnHDCopyIsPublishedAsTheMediaItCarries(t *testing.T) {
 		{"an HD video", wrapped(associatedVideo(tiedTo(waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD, parent)), nil),
 			protocol.MediaVideo, &protocol.Association{Kind: protocol.AssociationHDCopy, ParentID: "3EB0PARENT"}},
 		{"an HEVC video", wrapped(associatedVideo(tiedTo(waE2E.MessageAssociation_HEVC_VIDEO_DUAL_UPLOAD, parent)), nil),
-			protocol.MediaVideo, &protocol.Association{Kind: protocol.AssociationHDCopy, ParentID: "3EB0PARENT"}},
+			protocol.MediaVideo, nil},
 		{"a streamed HD video", wrapped(associatedVideo(tiedTo(waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD, parent)), nil),
 			protocol.MediaVideo, &protocol.Association{Kind: protocol.AssociationHDCopy, ParentID: "3EB0PARENT"}},
 		{"an original photo", wrapped(associatedImage(tiedTo(waE2E.MessageAssociation_ORIGINAL_IMAGE_DUAL_UPLOAD, parent)), nil),
@@ -88,6 +88,8 @@ func TestAnAlbumItemOrAnHDCopyIsPublishedAsTheMediaItCarries(t *testing.T) {
 		{"an album photo whose parent has no id", wrapped(associatedImage(tiedTo(waE2E.MessageAssociation_MEDIA_ALBUM, proto.String(""))), nil),
 			protocol.MediaImage, nil},
 		{"a photo sent alone", associatedImage(nil), protocol.MediaImage, nil},
+		{"an album photo with nothing to open", associatedImage(tiedTo(waE2E.MessageAssociation_MEDIA_ALBUM, parent)),
+			protocol.MediaImage, &protocol.Association{Kind: protocol.AssociationAlbumItem, ParentID: "3EB0PARENT"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
