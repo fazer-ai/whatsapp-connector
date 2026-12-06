@@ -477,16 +477,6 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		sid, sid, jid.String()); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
-	// And the people another account's client was shown with a name: this account's book
-	// does not have them, and would clear names it never gave. On the account and not the
-	// device, unlike the rows above, and whether or not a mapping is there to compare: the
-	// same account paired again, after a repair that deleted the mapping, still has the
-	// client that was shown them.
-	if _, err := tx.ExecContext(ctx, c.rebind(`
-		DELETE FROM wac_named_contact WHERE sid = ? AND account <> ?`),
-		sid, jid.User); err != nil {
-		return fmt.Errorf("store: bind %s: %w", sid, err)
-	}
 	// And the files this account sent, whose keys and chats are the previous account's:
 	// an edit under the new pairing must not be built out of one of them.
 	if _, err := tx.ExecContext(ctx, c.rebind(`
@@ -508,6 +498,18 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		ON CONFLICT (sid) DO UPDATE SET
 			jid = excluded.jid, account = excluded.account, bound_at = excluded.bound_at`),
 		sid, jid.String(), jid.User, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("store: bind %s: %w", sid, err)
+	}
+	// And the people another account's client was shown with a name: this account's book
+	// does not have them, and would clear names it never gave. On the account and not the
+	// device, unlike the rows above, and whether or not a mapping is there to compare: the
+	// same account paired again, after a repair that deleted the mapping, still has the
+	// client that was shown them. After the mapping is rewritten, so a write to the record
+	// that read the previous account (and holds its row, see putNamed) has either landed
+	// before this delete or reads the new account and is refused.
+	if _, err := tx.ExecContext(ctx, c.rebind(`
+		DELETE FROM wac_named_contact WHERE sid = ? AND account <> ?`),
+		sid, jid.User); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -608,12 +610,6 @@ func (c *Container) forget(ctx context.Context, sid string, alsoDesired bool) er
 		if err := c.dropDesired(ctx, sid); err != nil {
 			return err
 		}
-		// And the record of what the client was shown, which a repair keeps for the same
-		// account to find again (see wac_named_contact). A session that ends has no client
-		// left to clear a name for.
-		if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
-			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
-		}
 	}
 	// The media parts go with the mapping, by the cascade on wac_media_part rather than
 	// by a delete here. An explicit one would only cover the case the constraint already
@@ -621,7 +617,19 @@ func (c *Container) forget(ctx context.Context, sid string, alsoDesired bool) er
 	// own schema up without them, so a store with them off does not boot at all -- and
 	// it would leave the case a delete cannot cover, which is a write already on its way
 	// when the mapping goes.
-	return c.unbind(ctx, sid)
+	if err := c.unbind(ctx, sid); err != nil {
+		return err
+	}
+	// And the record of what the client was shown, which a repair keeps for the same
+	// account to find again (see wac_named_contact). A session that ends has no client left
+	// to clear a name for. After the unbind, so a write racing it either landed already or
+	// finds no pairing and is refused.
+	if alsoDesired {
+		if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
+			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
+		}
+	}
+	return nil
 }
 
 // JID reports which device a session is bound to, and whether it is bound at all.

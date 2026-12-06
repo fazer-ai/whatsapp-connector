@@ -70,8 +70,15 @@ func (c *Container) putNamed(ctx context.Context, sid, account string, drop, add
 		return fmt.Errorf("store: write the named contacts of %s: %w", sid, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// The pairing's row is held to the end of the write, so a bind of another account waits
+	// for it and then drops what it wrote (see Bind). SQLite has one connection and runs the
+	// two one after the other already.
+	check := `SELECT account FROM wac_session_device WHERE sid = ?`
+	if c.dialect == dialectPostgres {
+		check += ` FOR UPDATE`
+	}
 	var paired string
-	err = tx.QueryRowContext(ctx, c.rebind(`SELECT account FROM wac_session_device WHERE sid = ?`), sid).Scan(&paired)
+	err = tx.QueryRowContext(ctx, c.rebind(check), sid).Scan(&paired)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && paired != account) {
 		return fmt.Errorf("store: write the named contacts of %s for %s: %w", sid, account, ErrNotThisAccount)
 	}
