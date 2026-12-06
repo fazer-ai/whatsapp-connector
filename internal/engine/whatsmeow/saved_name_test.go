@@ -1,6 +1,8 @@
 package whatsmeow
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -92,10 +94,32 @@ func TestAResolveCarriesTheNameTheAddressBookHasForThem(t *testing.T) {
 	}
 }
 
-// contactUpdates reads one contact.updated and holds it to the contract.
+// contactUpdates reads one contact.updated, holds it to the contract and settles it as
+// published, which is what lets the session send the next one.
 func contactUpdates(t *testing.T, session *Session) []map[string]any {
 	t.Helper()
-	payload := published(t, session, protocol.EventContactUpdated, "event_contact_updated")
+	return settledUpdates(t, session, nil)
+}
+
+// settledUpdates is contactUpdates with the publish's outcome chosen by the test.
+func settledUpdates(t *testing.T, session *Session, outcome error) []map[string]any {
+	t.Helper()
+	emission := next(t, session)
+	if emission.Type != protocol.EventContactUpdated {
+		t.Fatalf("published %q, want %q", emission.Type, protocol.EventContactUpdated)
+	}
+	var shape any
+	if err := json.Unmarshal(emission.Payload, &shape); err != nil {
+		t.Fatalf("unmarshal the payload: %v", err)
+	}
+	if err := contractShape(t, "event_contact_updated").Validate(shape); err != nil {
+		t.Fatalf("contact.updated does not validate against the contract: %v", err)
+	}
+	if emission.Settle == nil {
+		t.Fatal("contact.updated went out with nobody waiting to hear whether it was published")
+	}
+	emission.Settle(outcome)
+	payload := decode(t, emission.Payload)
 	listed, _ := payload["contacts"].([]any)
 	contacts := make([]map[string]any, 0, len(listed))
 	for _, one := range listed {
@@ -179,9 +203,11 @@ func TestTheAddressBookOfAFullSyncIsPublishedInBatches(t *testing.T) {
 	drain(t, session)
 	want := map[string]string{}
 	var entries []waStore.ContactEntry
-	for i := 1; i <= 37; i++ {
-		phone := fmt.Sprintf("55119999902%02d", i)
-		want[phone] = fmt.Sprintf("Agenda %02d", i)
+	// One past a full batch, so the last one is a partial batch of one.
+	const saved = addressBookBatch + 1
+	for i := 1; i <= saved; i++ {
+		phone := fmt.Sprintf("551199999%04d", 200+i)
+		want[phone] = fmt.Sprintf("Agenda %03d", i)
 		entries = append(entries, waStore.ContactEntry{
 			JID: waTypes.NewJID(phone, waTypes.DefaultUserServer), FullName: want[phone],
 		})
@@ -219,8 +245,9 @@ func TestTheAddressBookOfAFullSyncIsPublishedInBatches(t *testing.T) {
 			delete(want, phone)
 		}
 	}
-	if frames >= 37 || biggest < 2 {
-		t.Errorf("37 contacts went out in %d frames of at most %d, want a few batches", frames, biggest)
+	if frames != 2 || biggest != addressBookBatch {
+		t.Errorf("%d contacts went out in %d frames of at most %d, want two batches of at most %d",
+			saved, frames, biggest, addressBookBatch)
 	}
 	quiet(t, session, "the address book went out in its batches")
 }
@@ -291,4 +318,105 @@ func TestANameIsNotFoundThroughAPairingThisAccountWasNotShown(t *testing.T) {
 	if from, _ := message["sender"].(map[string]any); from["saved_name"] != nil || from["phone"] != nil {
 		t.Errorf("the sender is %v, found through a pairing this account was not shown", from)
 	}
+}
+
+// A change the stream did not take is not gone: nothing at WhatsApp sends it again, so
+// the session keeps it and tries again on the next connection (#433).
+func TestAContactChangeTheStreamRefusedIsPublishedOnTheNextConnection(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	jid := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")}})
+	settledUpdates(t, session, errors.New("the stream is down"))
+	quiet(t, session, "a refused change is not retried until there is a connection to try on")
+
+	session.handle(&waEvents.Connected{})
+	for {
+		emission := next(t, session)
+		if emission.Type != protocol.EventContactUpdated {
+			if emission.Settle != nil {
+				emission.Settle(nil)
+			}
+			continue
+		}
+		contacts, _ := decode(t, emission.Payload)["contacts"].([]any)
+		first, _ := contacts[0].(map[string]any)
+		if first["saved_name"] != "Ana Compras" {
+			t.Errorf("the retry published %v, want the change that was refused", first)
+		}
+		emission.Settle(nil)
+		return
+	}
+}
+
+// Two changes to one contact reach the stream in the order the phone made them, even
+// when the first one is slow to land: the second is not handed over until the first is
+// settled, so a clear cannot overtake the rename before it.
+func TestContactChangesReachTheStreamInTheOrderThePhoneMadeThem(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	jid := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")}})
+	session.handle(&waEvents.Contact{JID: jid})
+
+	first := next(t, session)
+	quiet(t, session, "the clear was handed over before the rename was settled")
+	first.Settle(nil)
+	contacts := contactUpdates(t, session)
+	if saved, present := contacts[0]["saved_name"]; !present || saved != nil {
+		t.Errorf("the second change published %v, want the clear", contacts[0])
+	}
+}
+
+// A person this account knows by both addresses can be filed in the book under each, and
+// the book names them once.
+func TestTheAddressBookNamesAPersonFiledUnderBothAddressesOnce(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	both := textMessage("3EB0SAVEDBOOK", "oi")
+	both.Info.Chat, both.Info.Sender, both.Info.SenderAlt = lid, lid, phone
+	publishedBy(t, session, both)
+	drain(t, session)
+
+	if err := session.current().Store.Contacts.PutAllContactNames(t.Context(), []waStore.ContactEntry{
+		{JID: phone, FullName: "Ana da Silva"},
+		{JID: lid, FullName: "Ana"},
+	}); err != nil {
+		t.Fatalf("file the address book: %v", err)
+	}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+
+	contacts := contactUpdates(t, session)
+	if len(contacts) != 1 || contacts[0]["saved_name"] != "Ana da Silva" {
+		t.Errorf("the book published %v, want the person once, under the name filed with the number", contacts)
+	}
+}
+
+// A change queued under one account and written after the session moved to another is
+// dropped at the write: it names somebody in the previous account's address book.
+func TestAContactChangeFromThePreviousAccountIsNotWritten(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	session.handle(&waEvents.Contact{
+		JID:    waTypes.NewJID("5511999990101", waTypes.DefaultUserServer),
+		Action: &waSyncAction.ContactAction{FullName: proto.String("Ana Compras")},
+	})
+	emission := next(t, session)
+	if emission.Claim == nil || !emission.Claim() {
+		t.Fatal("a change of the current account would not be written")
+	}
+	session.aliases.forget()
+	if emission.Claim() {
+		t.Error("a change of the previous account would still be written")
+	}
+	emission.Settle(nil)
 }

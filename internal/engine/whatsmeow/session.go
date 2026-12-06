@@ -64,9 +64,11 @@ type Session struct {
 	inbox chan pending
 	// ends holds a slot for every end waiting for room off the dispatch (offDispatch and
 	// owePlace).
-	ends   chan struct{}
-	events chan engine.Emission
-	done   chan struct{}
+	ends chan struct{}
+	// contacts is the queue of address-book changes waiting for the stream (#433).
+	contacts contactQueue
+	events   chan engine.Emission
+	done     chan struct{}
 
 	// ctx is the session's own lifetime, cancelled by Close. Every socket the client
 	// dials is dialled under it, so a Close during a handshake tears the dial down
@@ -5231,6 +5233,8 @@ func (s *Session) handle(rawEvent any) bool {
 		// owner's, is finished on a socket that can download it. Nothing else brings it
 		// back: the phone does not announce a dump twice.
 		go s.replayHistory()
+		// The same for a contact change the last connection could not publish.
+		s.publishQueuedContacts()
 	case *waEvents.KeepAliveTimeout:
 		// The socket is open and the server stopped answering on it. Nobody else is going
 		// to say so for a while: whatsmeow's own patience here is KeepAliveMaxFailTime,

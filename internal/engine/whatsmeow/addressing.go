@@ -257,6 +257,15 @@ func (s *Session) looking() (context.Context, context.CancelFunc) {
 // The name the paired phone's address book has for them is filled in last, from both
 // addresses, because the book files a contact under whichever one the phone had (#433).
 func (s *Session) party(ctx context.Context, jids ...waTypes.JID) protocol.Party {
+	named := s.addresses(ctx, jids...)
+	if named.Phone != "" || named.LID != "" {
+		s.savedNameFromStore(ctx, &named)
+	}
+	return named
+}
+
+// addresses is party without the address book's name, for a caller that already has it.
+func (s *Session) addresses(ctx context.Context, jids ...waTypes.JID) protocol.Party {
 	s.aliases.observe(ctx, jids...)
 	var named protocol.Party
 	naming(&named, jids...)
@@ -269,9 +278,6 @@ func (s *Session) party(ctx context.Context, jids ...waTypes.JID) protocol.Party
 			continue
 		}
 		naming(&named, alt)
-	}
-	if named.Phone != "" || named.LID != "" {
-		s.savedNameFromStore(ctx, &named)
 	}
 	return named
 }
