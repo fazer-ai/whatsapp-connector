@@ -157,25 +157,59 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 		return
 	}
 	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
-	s.fileOnTheTwin(event, &named)
-	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named)})
+	// Taken before the store is touched below, so the change is dated when it was learned
+	// and not after a write that can take as long as the store does.
+	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named)}
+	s.fileOnBothRows(event, &named, job.generation)
+	s.queueContacts(job)
 }
 
-// fileOnTheTwin writes a change to the person's other row too. whatsmeow files it only
-// under the address the change arrived on, and a person is often in the store under both
-// their number and their LID: the row left behind still has the old name, and since every
-// reader asks the number first, the next message, a resolve or a book would bring that
-// name back after the change was published (#442). A clear is written the same way, as no
-// name.
+// rowName is the name a contact row holds, the two halves WhatsApp keeps.
+type rowName struct{ first, full string }
+
+// filedRows are the contact rows this session wrote a name into on a change that arrived
+// under the person's other address, with the name it wrote, for one account.
+type filedRows struct {
+	mu         sync.Mutex
+	generation uint64
+	names      map[waTypes.JID]rowName
+}
+
+// fileOnBothRows makes the person's two rows say what this change says. whatsmeow files a
+// change only under the address it arrived on, and a person is often in the store under
+// both their number and their LID: the row left behind keeps the old name, and since every
+// reader asks the number first, the next message, a resolve or a book would bring that name
+// back after the change was published (#442). A clear is written the same way, as no name.
 //
-// Best effort: a write that fails leaves the twin as it was, which is where it was before
-// this ran, and the change itself is already in the store and on its way out.
-func (s *Session) fileOnTheTwin(event *waEvents.Contact, named *protocol.Party) {
+// whatsmeow writes every change of a patch before it reports the first one, so when this
+// runs the store already holds the last word of the patch, and a change can be stale here:
+//
+//   - The change's own row holding another name means a later change of the same address
+//     came in the same patch, unless that name is one this function put there for the
+//     other address. A stale change writes nothing, and the later one, reported after it,
+//     does the writing.
+//   - Otherwise this is the newest change the store has for its address, and it is written
+//     to both rows. When it overwrites a later change of the other address from the same
+//     patch, that change is reported after this one and finds its own row holding the name
+//     written here, which is how it knows to write itself back. Reports come in the order
+//     of the changes, so the last change of the patch is the last to write.
+//
+// Only a row that already names somebody is written: the store keeps a row for everybody
+// the account has met, under their push name, and naming that one would add a second
+// contact to the book, under an address the phone never saved.
+//
+// Best effort: a read or a write that fails leaves the rows as they were, and the change
+// itself is already in the store and on its way out.
+func (s *Session) fileOnBothRows(event *waEvents.Contact, named *protocol.Party, generation uint64) {
+	address, ok := addressOf(event.JID)
+	if !ok {
+		return
+	}
 	var twin waTypes.JID
 	switch {
-	case event.JID.Server == waTypes.HiddenUserServer && named.Phone != "":
+	case address.Kind == protocol.AddressLID && named.Phone != "":
 		twin = waTypes.NewJID(named.Phone, waTypes.DefaultUserServer)
-	case event.JID.Server == waTypes.DefaultUserServer && named.LID != "":
+	case address.Kind == protocol.AddressPhone && named.LID != "":
 		twin = waTypes.NewJID(named.LID, waTypes.HiddenUserServer)
 	default:
 		return
@@ -186,9 +220,47 @@ func (s *Session) fileOnTheTwin(event *waEvents.Contact, named *protocol.Party) 
 	}
 	ctx, done := context.WithTimeout(s.ctx, s.storeLimit)
 	defer done()
-	if err := contacts.PutContactName(ctx, twin, event.Action.GetFirstName(), event.Action.GetFullName()); err != nil {
-		s.log.Warn().Err(err).Msg("could not file a contact change under the person's other address")
+	said := rowName{first: event.Action.GetFirstName(), full: event.Action.GetFullName()}
+
+	s.filed.mu.Lock()
+	defer s.filed.mu.Unlock()
+	if s.filed.generation != generation || s.filed.names == nil {
+		s.filed.generation, s.filed.names = generation, make(map[waTypes.JID]rowName)
 	}
+	own, err := contacts.GetContact(ctx, event.JID)
+	if err != nil {
+		s.log.Warn().Err(err).Msg("could not read the row a contact change was filed under")
+		return
+	}
+	held := rowName{first: own.FirstName, full: own.FullName}
+	if held != said {
+		written, wrote := s.filed.names[event.JID]
+		if !wrote || held != written {
+			return
+		}
+		if !s.fileRow(ctx, contacts, event.JID, said) {
+			return
+		}
+	}
+	other, err := contacts.GetContact(ctx, twin)
+	if err != nil {
+		s.log.Warn().Err(err).Msg("could not read the person's other contact row")
+		return
+	}
+	if savedNameOf(other.FirstName, other.FullName) == "" || (rowName{first: other.FirstName, full: other.FullName}) == said {
+		return
+	}
+	s.fileRow(ctx, contacts, twin, said)
+}
+
+// fileRow writes a name into a contact row and remembers it as written here.
+func (s *Session) fileRow(ctx context.Context, contacts waStore.ContactStore, jid waTypes.JID, name rowName) bool {
+	if err := contacts.PutContactName(ctx, jid, name.first, name.full); err != nil {
+		s.log.Warn().Err(err).Msg("could not file a contact change under the person's other address")
+		return false
+	}
+	s.filed.names[jid] = name
+	return true
 }
 
 // addressBookSynced queues the whole address book after a full sync of the patch that
@@ -335,6 +407,10 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	// already shows the newest of them: one followed by a later change of the same person
 	// would put an older name back before that later one settles it again (#442). Only the
 	// last change of each person goes.
+	// Kept on the book as well, so a publish that fails and is tried again on the next
+	// connection goes out under the same date: the changes it absorbed are gone from the
+	// queue by then.
+	kept[0].learned = learned
 	s.contacts.jobs = supersede(kept)
 	s.contacts.mu.Unlock()
 	for start := 0; start < len(book); start += addressBookBatch {
@@ -418,15 +494,16 @@ func partyKeys(named *protocol.Party) []string {
 // replaces. A book names nobody, so it neither replaces anything nor is replaced. A change
 // from an account the session no longer has needs no care here: the worker drops it as it
 // reaches the head whether it is kept or not.
+//
+// Sharing an address is not enough when the two changes name the other one differently: a
+// number handed to somebody else, or a LID seen with a number that is not this one, is two
+// people, and the earlier change is the only word the client gets about the first of them.
 func supersede(jobs []contactJob) []contactJob {
-	later := make(map[string]bool)
 	keep := make([]bool, len(jobs))
-	for i := len(jobs) - 1; i >= 0; i-- {
-		keys := partyKeys(&jobs[i].update.Party)
-		keep[i] = !slices.ContainsFunc(keys, func(key string) bool { return later[key] })
-		for _, key := range keys {
-			later[key] = true
-		}
+	for i := range jobs {
+		keep[i] = !slices.ContainsFunc(jobs[i+1:], func(later contactJob) bool {
+			return samePerson(&jobs[i].update.Party, &later.update.Party)
+		})
 	}
 	kept := jobs[:0]
 	for i := range jobs {
@@ -435,6 +512,17 @@ func supersede(jobs []contactJob) []contactJob {
 		}
 	}
 	return kept
+}
+
+// samePerson is two parties that share an address and do not disagree on the other.
+func samePerson(a, b *protocol.Party) bool {
+	samePhone := a.Phone != "" && a.Phone == b.Phone
+	sameLID := a.LID != "" && a.LID == b.LID
+	if !samePhone && !sameLID {
+		return false
+	}
+	differ := func(x, y string) bool { return x != "" && y != "" && x != y }
+	return !differ(a.Phone, b.Phone) && !differ(a.LID, b.LID)
 }
 
 // unlistedClear is a change that took a name away from somebody a book does not list.

@@ -2,6 +2,7 @@ package whatsmeow
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	waTypes "go.mau.fi/whatsmeow/types"
 	waEvents "go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/fazer-ai/whatsapp-connector/internal/protocol"
 )
 
 // whileRead runs during calls before the book is read, the way changes arrive while the
@@ -204,4 +207,189 @@ func TestAChangeWithNoKnownTwinIsStillFiled(t *testing.T) {
 		t.Fatalf("the party is named %q, want Novo", got)
 	}
 	quiet(t, session, "a single rename was published twice")
+}
+
+// A book whose publish fails goes out on the next attempt dated as it would have the first
+// time: the change it absorbed is out of the queue by then and cannot date it again.
+func TestABookTriedAgainKeepsTheDateOfWhatItAbsorbed(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	var clock atomic.Int64
+	clock.Store(1_000)
+	session.wallClock = func() time.Time { return time.UnixMilli(clock.Load()) }
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	clock.Store(2_000)
+	renameOnThePhone(t, session, "5511999990101", "Ana B")
+	held.Settle(nil)
+	next(t, session).Settle(errors.New("redis is gone"))
+
+	session.contactsConnected()
+	if again := next(t, session); again.At != 2_000 {
+		t.Fatalf("the book tried again is dated %d, want 2000 as the first attempt was", again.At)
+	}
+}
+
+// whatsmeow writes every change of a patch before it reports the first, so the store holds
+// the patch's last word when each report comes in. Whatever the order, both rows end up
+// with the newest change, and a change the store has already moved past writes nothing.
+func TestChangesOfOnePatchLeaveBothRowsWithTheNewest(t *testing.T) {
+	t.Parallel()
+
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	type change struct {
+		under waTypes.JID
+		name  string
+	}
+	for _, tc := range []struct {
+		name  string
+		patch []change
+		want  string
+		// lidWant is what the LID row ends with when it is not want: a row the patch
+		// cleared names nobody, and the rename after it does not save the person there.
+		lidWant *string
+	}{
+		{name: "the LID then the number", patch: []change{{lid, "Um"}, {phone, "Dois"}}, want: "Dois"},
+		{name: "the number then the LID", patch: []change{{phone, "Um"}, {lid, "Dois"}}, want: "Dois"},
+		{name: "the LID, the number, the LID", patch: []change{{lid, "Um"}, {phone, "Dois"}, {lid, "Tres"}}, want: "Tres"},
+		{name: "twice under the number", patch: []change{{phone, "Um"}, {phone, "Dois"}}, want: "Dois"},
+		{name: "a clear under the LID, then a rename under the number", patch: []change{{lid, ""}, {phone, "Dois"}}, want: "Dois", lidWant: proto.String("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			session, _ := newTestSession(t, "5511999990001")
+			for _, row := range []waTypes.JID{phone, lid} {
+				if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+					t.Fatalf("file %s: %v", row, err)
+				}
+			}
+			knownPair(t, session, phone, lid)
+			drain(t, session)
+
+			for _, c := range tc.patch {
+				if err := session.current().Store.Contacts.PutContactName(t.Context(), c.under, "", c.name); err != nil {
+					t.Fatalf("file %s: %v", c.under, err)
+				}
+			}
+			for _, c := range tc.patch {
+				action := &waSyncAction.ContactAction{}
+				if c.name != "" {
+					action.FullName = proto.String(c.name)
+				}
+				session.handle(&waEvents.Contact{JID: c.under, Action: action})
+			}
+			for _, row := range []waTypes.JID{phone, lid} {
+				want := tc.want
+				if row == lid && tc.lidWant != nil {
+					want = *tc.lidWant
+				}
+				if got := savedUnder(t, session, row); got != want {
+					t.Fatalf("the row under %s holds %q, want %q", row, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A change reported after the store moved past it under its own address leaves the other
+// row alone, instead of putting a name there that the change after it has to take back.
+func TestAStaleChangeWritesNothing(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	for _, row := range []waTypes.JID{phone, lid} {
+		if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+			t.Fatalf("file %s: %v", row, err)
+		}
+	}
+	knownPair(t, session, phone, lid)
+	drain(t, session)
+
+	if err := session.current().Store.Contacts.PutContactName(t.Context(), phone, "", "Dois"); err != nil {
+		t.Fatalf("file the number: %v", err)
+	}
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Um")}})
+	if got := savedUnder(t, session, lid); got != "Velho" {
+		t.Fatalf("a change the store had moved past wrote %q under the LID", got)
+	}
+}
+
+// The store keeps a row for everybody the account has met, under their push name. A change
+// under the person's other address does not give that row a saved name: it would be a
+// second contact in the book, under an address the phone never saved.
+func TestAChangeDoesNotSaveTheOtherAddressWhenThePhoneNeverDid(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		pushOnly bool
+	}{
+		{name: "a row with only a push name", pushOnly: true},
+		{name: "no row at all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			session, _ := newTestSession(t, "5511999990001")
+			phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+			lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+			if tc.pushOnly {
+				if _, _, err := session.current().Store.Contacts.PutPushName(t.Context(), phone, "Ana do Zap"); err != nil {
+					t.Fatalf("file the push name: %v", err)
+				}
+			}
+			if err := session.current().Store.Contacts.PutContactName(t.Context(), lid, "", "Velho"); err != nil {
+				t.Fatalf("file the LID: %v", err)
+			}
+			knownPair(t, session, phone, lid)
+			drain(t, session)
+
+			renameUnder(t, session, lid, "Novo")
+			contactUpdates(t, session)
+			if got := savedUnder(t, session, phone); got != "" {
+				t.Fatalf("the number was given the saved name %q", got)
+			}
+			session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+			if book := contactUpdates(t, session); len(book) != 1 || book[0]["saved_name"] != "Novo" {
+				t.Fatalf("the book is %v, want the one contact the phone saved", book)
+			}
+		})
+	}
+}
+
+// Two changes that share an address but name the other one differently are two people:
+// a number handed to somebody else, say. The earlier one is the client's only word about
+// the first of them, so a later change does not stand for it.
+func TestSupersedeKeepsAChangeOfSomebodyElse(t *testing.T) {
+	t.Parallel()
+
+	job := func(phone, lid string) contactJob {
+		return contactJob{update: contactUpdate{Party: protocol.Party{Phone: phone, LID: lid}}}
+	}
+	for _, tc := range []struct {
+		name string
+		jobs []contactJob
+		kept int
+	}{
+		{name: "the same number with another LID", jobs: []contactJob{job("5511", "901"), job("5511", "902")}, kept: 2},
+		{name: "the same LID with another number", jobs: []contactJob{job("5511", "901"), job("5522", "901")}, kept: 2},
+		{name: "the same number, the LID learned later", jobs: []contactJob{job("5511", ""), job("5511", "901")}, kept: 1},
+		{name: "the same LID, the number not carried", jobs: []contactJob{job("5511", "901"), job("", "901")}, kept: 1},
+		{name: "nothing shared", jobs: []contactJob{job("5511", ""), job("", "901")}, kept: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := supersede(tc.jobs); len(got) != tc.kept {
+				t.Fatalf("supersede kept %v, want %d", got, tc.kept)
+			}
+		})
+	}
 }

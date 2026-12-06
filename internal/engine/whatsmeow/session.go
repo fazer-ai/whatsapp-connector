@@ -67,6 +67,7 @@ type Session struct {
 	ends chan struct{}
 	// contacts is the queue of address-book changes waiting for the stream (#433).
 	contacts contactQueue
+	filed    filedRows
 	events   chan engine.Emission
 	done     chan struct{}
 
