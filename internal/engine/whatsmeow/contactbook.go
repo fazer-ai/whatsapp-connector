@@ -157,7 +157,38 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 		return
 	}
 	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
+	s.fileOnTheTwin(event, &named)
 	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named)})
+}
+
+// fileOnTheTwin writes a change to the person's other row too. whatsmeow files it only
+// under the address the change arrived on, and a person is often in the store under both
+// their number and their LID: the row left behind still has the old name, and since every
+// reader asks the number first, the next message, a resolve or a book would bring that
+// name back after the change was published (#442). A clear is written the same way, as no
+// name.
+//
+// Best effort: a write that fails leaves the twin as it was, which is where it was before
+// this ran, and the change itself is already in the store and on its way out.
+func (s *Session) fileOnTheTwin(event *waEvents.Contact, named *protocol.Party) {
+	var twin waTypes.JID
+	switch {
+	case event.JID.Server == waTypes.HiddenUserServer && named.Phone != "":
+		twin = waTypes.NewJID(named.Phone, waTypes.DefaultUserServer)
+	case event.JID.Server == waTypes.DefaultUserServer && named.LID != "":
+		twin = waTypes.NewJID(named.LID, waTypes.HiddenUserServer)
+	default:
+		return
+	}
+	contacts, readable := s.contactStore()
+	if !readable {
+		return
+	}
+	ctx, done := context.WithTimeout(s.ctx, s.storeLimit)
+	defer done()
+	if err := contacts.PutContactName(ctx, twin, event.Action.GetFirstName(), event.Action.GetFullName()); err != nil {
+		s.log.Warn().Err(err).Msg("could not file a contact change under the person's other address")
+	}
 }
 
 // addressBookSynced queues the whole address book after a full sync of the patch that
@@ -282,6 +313,10 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 			listed[key] = true
 		}
 	}
+	// What the book stands for is dated by the newest of it: a change it absorbed was
+	// learned after the sync that queued the book, and going out under the book's own time
+	// would date that name earlier than the session knew it.
+	learned := job.learned
 	s.contacts.mu.Lock()
 	kept := s.contacts.jobs[:1:1]
 	for i, queued := range s.contacts.jobs[1:] {
@@ -290,15 +325,21 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		// book's store.
 		if i+1 < behind && !queued.book && queued.generation == job.generation &&
 			!unlistedClear(&queued.update, listed) {
+			learned = max(learned, queued.learned)
 			continue
 		}
 		kept = append(kept, queued)
 	}
-	s.contacts.jobs = kept
+	// The count is taken before the read, so changes that arrive while the store is being
+	// read are in the book and still queued after it. Each goes out after the book, which
+	// already shows the newest of them: one followed by a later change of the same person
+	// would put an older name back before that later one settles it again (#442). Only the
+	// last change of each person goes.
+	s.contacts.jobs = supersede(kept)
 	s.contacts.mu.Unlock()
 	for start := 0; start < len(book); start += addressBookBatch {
 		batch := book[start:min(start+addressBookBatch, len(book))]
-		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, job.learned, claim) {
+		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, learned, claim) {
 			return false
 		}
 	}
@@ -371,6 +412,29 @@ func partyKeys(named *protocol.Party) []string {
 		keys = append(keys, "lid:"+named.LID)
 	}
 	return keys
+}
+
+// supersede drops each change that a later change of the same person, by number or by LID,
+// replaces. A book names nobody, so it neither replaces anything nor is replaced. A change
+// from an account the session no longer has needs no care here: the worker drops it as it
+// reaches the head whether it is kept or not.
+func supersede(jobs []contactJob) []contactJob {
+	later := make(map[string]bool)
+	keep := make([]bool, len(jobs))
+	for i := len(jobs) - 1; i >= 0; i-- {
+		keys := partyKeys(&jobs[i].update.Party)
+		keep[i] = !slices.ContainsFunc(keys, func(key string) bool { return later[key] })
+		for _, key := range keys {
+			later[key] = true
+		}
+	}
+	kept := jobs[:0]
+	for i := range jobs {
+		if keep[i] {
+			kept = append(kept, jobs[i])
+		}
+	}
+	return kept
 }
 
 // unlistedClear is a change that took a name away from somebody a book does not list.
