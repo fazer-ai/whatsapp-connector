@@ -143,7 +143,11 @@ func (s *Session) describeGroup(ctx context.Context, info *waTypes.GroupInfo) gr
 		// only for what it does not: whatsmeow fills PhoneNumber and LID separately, so
 		// most rows answer without a lookup at all.
 		party := s.addresses(ctx, member.JID, member.PhoneNumber, member.LID)
-		s.savedNameFromStore(enriching, &party)
+		// Once the budget is spent the rest are not asked at all: a read on an expired
+		// context still costs each of them a turn at the store and a logged failure.
+		if enriching.Err() == nil {
+			s.savedNameFromStore(enriching, &party)
+		}
 		if party.Phone == "" && party.LID == "" {
 			// Nobody this connector can name. An anonymous participant in an
 			// announcement group is the case, and a row with no party is one the

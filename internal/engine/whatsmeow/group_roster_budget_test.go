@@ -1,10 +1,13 @@
 package whatsmeow
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	waStore "go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
 )
 
@@ -22,39 +25,89 @@ func rosterOf(n int) *waTypes.GroupInfo {
 	return info
 }
 
-// A store that does not answer costs a roster one budget, not one per participant: the
-// description of a group of a hundred comes back as soon as the description of a group of
-// one does, with every participant and both of their addresses, and without the saved
-// names it could not read (#441).
-func TestARosterSpendsOneStoreBudgetWhateverItsSize(t *testing.T) {
+// recordingContacts is the session's contact store, with every read it is asked for
+// written down: the address, and the deadline the read was given. A stalled one answers
+// nothing until that deadline.
+type recordingContacts struct {
+	waStore.ContactStore
+	stalled bool
+
+	mu        sync.Mutex
+	asked     []waTypes.JID
+	deadlines []time.Time
+}
+
+func (r *recordingContacts) GetContact(ctx context.Context, jid waTypes.JID) (waTypes.ContactInfo, error) {
+	deadline, _ := ctx.Deadline()
+	r.mu.Lock()
+	r.asked = append(r.asked, jid)
+	r.deadlines = append(r.deadlines, deadline)
+	r.mu.Unlock()
+	if r.stalled {
+		<-ctx.Done()
+		return waTypes.ContactInfo{}, ctx.Err()
+	}
+	return r.ContactStore.GetContact(ctx, jid)
+}
+
+func recordContacts(t *testing.T, session *Session, stalled bool) *recordingContacts {
+	t.Helper()
+	recording := &recordingContacts{ContactStore: session.current().Store.Contacts, stalled: stalled}
+	session.current().Store.Contacts = recording
+	return recording
+}
+
+// Every saved name of a roster is read against one deadline, whatever the size of the
+// group: a bound that started again for each participant would let a store that does not
+// answer hold the account for the bound times the roster (#441).
+func TestARosterReadsItsSavedNamesAgainstOneDeadline(t *testing.T) {
 	t.Parallel()
 
-	const limit = 100 * time.Millisecond
-	for _, size := range []int{1, 100} {
-		container, session := stalledStore(t)
-		session.storeLimit = limit
-		hold(t, container)
+	session, _ := newTestSession(t, "5511999990001")
+	recording := recordContacts(t, session, false)
 
-		began := time.Now()
-		described := session.describeGroup(session.aliases.stamp(t.Context()), rosterOf(size))
-		took := time.Since(began)
+	session.describeGroup(session.aliases.stamp(t.Context()), rosterOf(20))
+	if len(recording.deadlines) < 20 {
+		t.Fatalf("the roster asked the store %d times, want every participant asked", len(recording.deadlines))
+	}
+	first := recording.deadlines[0]
+	if first.IsZero() {
+		t.Fatal("the roster read the store with no deadline")
+	}
+	for i, deadline := range recording.deadlines {
+		if !deadline.Equal(first) {
+			t.Fatalf("read %d had the deadline %s, want the roster's one %s", i, deadline, first)
+		}
+	}
+}
 
-		// The owner's lookup and the roster's: two budgets, whatever the size. A ceiling
-		// of ten leaves room for a slow run and is still a tenth of what a hundred
-		// participants cost when every one of them waits out its own.
-		if took > 10*limit {
-			t.Errorf("a roster of %d took %s on a store that does not answer, want at most %s", size, took, 10*limit)
+// A store that does not answer spends the roster's budget on the first participant, and
+// nobody after is asked: they come back with both of the addresses the group gave, and
+// without the saved names it could not read.
+func TestARosterStopsAskingOnceItsBudgetIsSpent(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	session.storeLimit = 20 * time.Millisecond
+	recording := recordContacts(t, session, true)
+
+	const size = 50
+	described := session.describeGroup(session.aliases.stamp(t.Context()), rosterOf(size))
+	first := rosterOf(1).Participants[0]
+	for _, jid := range recording.asked {
+		if jid.User != first.PhoneNumber.User && jid.User != first.LID.User {
+			t.Errorf("the store was asked about %s after the roster's budget was spent", jid)
 		}
-		if len(described.Participants) != size {
-			t.Fatalf("a roster of %d came back with %d participants", size, len(described.Participants))
+	}
+	if len(described.Participants) != size {
+		t.Fatalf("a roster of %d came back with %d participants", size, len(described.Participants))
+	}
+	for i, member := range described.Participants {
+		if member.Party.Phone != fmt.Sprintf("55119%07d", i) || member.Party.LID != fmt.Sprintf("%d", 900000+i) {
+			t.Errorf("participant %d came back as %+v, want both of the addresses the group gave", i, member.Party)
 		}
-		for i, member := range described.Participants {
-			if member.Party.Phone != fmt.Sprintf("55119%07d", i) || member.Party.LID != fmt.Sprintf("%d", 900000+i) {
-				t.Errorf("participant %d came back as %+v, want both of the addresses the group gave", i, member.Party)
-			}
-			if member.Party.SavedName != "" {
-				t.Errorf("participant %d has a saved name read from a store that does not answer", i)
-			}
+		if member.Party.SavedName != "" {
+			t.Errorf("participant %d has a saved name read from a store that does not answer", i)
 		}
 	}
 }
