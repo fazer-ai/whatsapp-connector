@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -98,7 +97,7 @@ func Fenced(device *store.Device, fence *Fence) *store.Device {
 	device.SenderKeys = fencedSenderKeys{device.SenderKeys, fence}
 	device.AppStateKeys = fencedAppStateKeys{device.AppStateKeys, fence}
 	device.AppState = fencedAppState{device.AppState, fence}
-	device.Contacts = serialContacts{ContactStore: fencedContacts{device.Contacts, fence}, cache: new(sync.Mutex)}
+	device.Contacts = serialContacts{ContactStore: fencedContacts{device.Contacts, fence}, cache: make(chan struct{}, 1)}
 	device.ChatSettings = fencedChatSettings{device.ChatSettings, fence}
 	device.MsgSecrets = fencedMsgSecrets{device.MsgSecrets, fence}
 	device.PrivacyTokens = fencedPrivacyTokens{device.PrivacyTokens, fence}
@@ -333,42 +332,69 @@ func (f fencedContacts) PutManyRedactedPhones(ctx context.Context, entries []sto
 // without it.
 type serialContacts struct {
 	store.ContactStore
-	cache *sync.Mutex
+	// cache holds one token: taken for a call, put back after it. A channel rather than a
+	// mutex so a caller gives up when its context does, instead of waiting out a bulk
+	// write stalled on the database.
+	cache chan struct{}
 }
 
+// take waits for the store, or for ctx to end.
+func (s serialContacts) take(ctx context.Context) error {
+	select {
+	case s.cache <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s serialContacts) give() { <-s.cache }
+
 func (s serialContacts) GetContact(ctx context.Context, user types.JID) (types.ContactInfo, error) {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return types.ContactInfo{}, err
+	}
+	defer s.give()
 	return s.ContactStore.GetContact(ctx, user)
 }
 
 func (s serialContacts) PutPushName(ctx context.Context, user types.JID, pushName string) (changed bool, previous string, err error) {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return false, "", err
+	}
+	defer s.give()
 	return s.ContactStore.PutPushName(ctx, user, pushName)
 }
 
 func (s serialContacts) PutBusinessName(ctx context.Context, user types.JID, businessName string) (changed bool, previous string, err error) {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return false, "", err
+	}
+	defer s.give()
 	return s.ContactStore.PutBusinessName(ctx, user, businessName)
 }
 
 func (s serialContacts) PutContactName(ctx context.Context, user types.JID, fullName, firstName string) error {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return err
+	}
+	defer s.give()
 	return s.ContactStore.PutContactName(ctx, user, fullName, firstName)
 }
 
 func (s serialContacts) PutAllContactNames(ctx context.Context, contacts []store.ContactEntry) error {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return err
+	}
+	defer s.give()
 	return s.ContactStore.PutAllContactNames(ctx, contacts)
 }
 
 func (s serialContacts) PutManyRedactedPhones(ctx context.Context, entries []store.RedactedPhoneEntry) error {
-	s.cache.Lock()
-	defer s.cache.Unlock()
+	if err := s.take(ctx); err != nil {
+		return err
+	}
+	defer s.give()
 	return s.ContactStore.PutManyRedactedPhones(ctx, entries)
 }
 

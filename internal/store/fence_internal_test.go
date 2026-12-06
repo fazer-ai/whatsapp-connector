@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // fenced is one of whatsmeow's stores, the decorator this package puts in front of it,
@@ -371,4 +372,19 @@ func writesOf() [][]string {
 		all = append(all, group.writes)
 	}
 	return all
+}
+
+// A caller waiting for the contact store gives up when its context does, instead of
+// waiting out whatever call holds it: a bulk write stalled on the database would otherwise
+// stall every saved-name lookup behind it past its deadline.
+func TestAContactCallWaitingForTheStoreHonoursItsDeadline(t *testing.T) {
+	t.Parallel()
+
+	contacts := serialContacts{cache: make(chan struct{}, 1)}
+	contacts.cache <- struct{}{} // another call holds the store
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := contacts.GetContact(ctx, types.EmptyJID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a lookup past its deadline answered %v, want the context's error", err)
+	}
 }

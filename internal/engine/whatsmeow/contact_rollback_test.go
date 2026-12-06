@@ -3,6 +3,7 @@ package whatsmeow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -532,4 +533,116 @@ func TestAChangeTheStoreMovedPastIsNotPublished(t *testing.T) {
 		t.Fatalf("the client saw %v, want the book's Ana C and the change that brought it", names)
 	}
 	quiet(t, session, "the change the store had moved past was published")
+}
+
+// A book that shows a person's last change stands for every earlier change of that person
+// queued with it. A clear under the LID that a rename under the number follows leaves the
+// LID's row empty for good, so the store check never catches the clear: published after the
+// book, it would take away the name the book just gave.
+func TestABookTakesInTheEarlierChangesOfAPersonItShows(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	for _, row := range []waTypes.JID{phone, lid} {
+		if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+			t.Fatalf("file %s: %v", row, err)
+		}
+	}
+	knownPair(t, session, phone, lid)
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	for _, write := range []struct {
+		under waTypes.JID
+		name  string
+	}{{lid, ""}, {phone, "Dois"}} { // one patch: both written, then both reported
+		if err := session.current().Store.Contacts.PutContactName(t.Context(), write.under, "", write.name); err != nil {
+			t.Fatalf("file %s: %v", write.under, err)
+		}
+	}
+	session.handle(&waEvents.Contact{JID: lid})
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Dois")}})
+	held.Settle(nil)
+
+	var names []any
+	for _, contact := range contactUpdates(t, session) {
+		if party, _ := contact["party"].(map[string]any); party["phone"] == phone.User {
+			names = append(names, contact["saved_name"])
+		}
+	}
+	renameOnThePhone(t, session, "5511999990104", "Marco") // a barrier: what was queued is out
+	for _, contact := range contactUpdates(t, session) {
+		if party, _ := contact["party"].(map[string]any); party["phone"] == phone.User {
+			names = append(names, contact["saved_name"])
+		}
+	}
+	if len(names) != 1 || names[0] != "Dois" {
+		t.Fatalf("the client saw %v for the contact, want only the book's Dois", names)
+	}
+}
+
+// A number handed to somebody else is two people under one address. The first holder's
+// change is not overtaken by the second holder's name in the number's row: it is the
+// client's only word about the first of them.
+func TestAChangeOfANumbersPreviousHolderIsStillPublished(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	saveContact(t, session, phone.User, "", "Ana")
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana"), LidJID: proto.String("902001@lid")}})
+	saveContact(t, session, phone.User, "", "Bia")
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Bia"), LidJID: proto.String("902002@lid")}})
+	held.Settle(nil)
+
+	var got []string
+	for range 2 {
+		contacts := contactUpdates(t, session)
+		party, _ := contacts[0]["party"].(map[string]any)
+		got = append(got, fmt.Sprintf("%v/%v", party["lid"], contacts[0]["saved_name"]))
+	}
+	if got[0] != "902001/Ana" || got[1] != "902002/Bia" {
+		t.Fatalf("published %v, want each holder's change", got)
+	}
+}
+
+// The book shows a number with the name its holder has now. A queued change of the
+// number's previous holder that happens to carry the same name is about somebody else, and
+// the book, which names the holder by their LID, does not stand for it.
+func TestABookDoesNotTakeInAChangeOfANumbersPreviousHolder(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	saveContact(t, session, phone.User, "", "Ana")
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana"), LidJID: proto.String("902001@lid")}})
+	looking, done := session.looking()
+	session.aliases.observe(looking, phone, waTypes.NewJID("902002", waTypes.HiddenUserServer)) // the number changes hands
+	done()
+	held.Settle(nil)
+
+	var lids []any
+	for range 2 {
+		for _, contact := range contactUpdates(t, session) {
+			if party, _ := contact["party"].(map[string]any); party["phone"] == phone.User {
+				lids = append(lids, party["lid"])
+			}
+		}
+	}
+	if len(lids) != 2 || lids[0] != "902002" || lids[1] != "902001" {
+		t.Fatalf("the number went out for %v, want the book's holder and then the previous one's change", lids)
+	}
 }
