@@ -172,7 +172,12 @@ func withBody(message *protocol.InboundMessage, event *waEvents.Message, render 
 	message.Referral = referralOf(said.context)
 	message.EntryPoint = entryPointOf(said.context)
 	message.Ephemeral = said.context.GetExpiration()
-	message.Association = association
+	// Only on a photo or a video: the association tells a client to join this message to
+	// another one's file, and a placeholder or a text has no file to join.
+	if media, isMedia := said.content.(protocol.MediaContent); isMedia &&
+		(media.Kind == protocol.MediaImage || media.Kind == protocol.MediaVideo) {
+		message.Association = association
+	}
 	return said.missing, true
 }
 

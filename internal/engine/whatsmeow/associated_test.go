@@ -175,3 +175,25 @@ func TestAnAlbumItemKeepsTheCaptionTheQuoteAndTheMentionsItCarries(t *testing.T)
 		t.Fatalf("the mentions are %+v, want %+v", payload.Message.Mentions, want)
 	}
 }
+
+// A tie on something that is not a photo or a video is no association to publish: there is
+// no file to put on the parent, and a client told otherwise would merge a text into it.
+func TestATieOnATextIsNotPublished(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	message := &waE2E.Message{
+		Conversation:       proto.String("oi"),
+		MessageContextInfo: tiedTo(waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD, proto.String("3EB0PARENT")),
+	}
+	emission := publishedBy(t, session, mediaEvent("3EB0CHILD", message))
+	var fields struct {
+		Message map[string]json.RawMessage `json:"message"`
+	}
+	if err := json.Unmarshal(emission.Payload, &fields); err != nil {
+		t.Fatalf("decode the event: %v", err)
+	}
+	if tie, present := fields.Message["association"]; present {
+		t.Fatalf("a text carries association %s", tie)
+	}
+}
