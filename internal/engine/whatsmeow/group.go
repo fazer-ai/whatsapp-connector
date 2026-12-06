@@ -128,12 +128,22 @@ func (s *Session) groupInfoOf(ctx context.Context, command *protocol.Command) (j
 func (s *Session) describeGroup(ctx context.Context, info *waTypes.GroupInfo) groupInfo {
 	described := s.describeGroupItself(ctx, info)
 	described.Participants = make([]groupParticipant, 0, len(info.Participants))
+	// One store budget for the saved names of the whole roster, not one per participant
+	// (#441). Each read is bounded already, but a bound that starts again for every member
+	// lets a store that does not answer hold the account's executor for the budget times
+	// the size of the group, and a creation hands this a context with no deadline of its
+	// own. Whoever is left when it runs out goes without a saved name: the addresses come
+	// from the group and from what this account was shown, neither of which is the store,
+	// so the roster is complete, only less annotated.
+	enriching, done := context.WithTimeout(ctx, s.storeLimit)
+	defer done()
 	for i := range info.Participants {
 		member := &info.Participants[i]
 		// Both namespaces off the participant itself where it has them, and the mapping
 		// only for what it does not: whatsmeow fills PhoneNumber and LID separately, so
 		// most rows answer without a lookup at all.
-		party := s.party(ctx, member.JID, member.PhoneNumber, member.LID)
+		party := s.addresses(ctx, member.JID, member.PhoneNumber, member.LID)
+		s.savedNameFromStore(enriching, &party)
 		if party.Phone == "" && party.LID == "" {
 			// Nobody this connector can name. An anonymous participant in an
 			// announcement group is the case, and a row with no party is one the
