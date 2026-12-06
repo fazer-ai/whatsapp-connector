@@ -173,16 +173,35 @@ func read(t *testing.T, streams *redisstream.Streams, sids ...string) ([]transpo
 // give up.
 func readWithin(t testing.TB, window time.Duration, streams *redisstream.Streams, sids ...string) ([]transport.Delivery, error) {
 	t.Helper()
+	delivered, _, err := readCounting(t, window, streams, sids...)
+	return delivered, err
+}
+
+// passes is what readCounting saw: every pass it ran, and the ones that sent a read and
+// came back from it without an error. A pass whose window was gone before the read went
+// out returns nothing and no error, and is no answer either. A pass the machine starved is run again and is no
+// answer; a second answer is a pass that should have been the last (#445).
+type passes struct{ ran, answered int }
+
+// readCounting is readWithin, saying how many passes it took and how many of them came
+// back answered.
+func readCounting(t testing.TB, window time.Duration, streams *redisstream.Streams, sids ...string) ([]transport.Delivery, passes, error) {
+	t.Helper()
+	var seen passes
 	for range starvedPasses {
-		delivered, again, err := pass(streams, window, sids)
+		delivered, again, went, err := pass(streams, window, sids)
+		seen.ran++
+		if went && err == nil {
+			seen.answered++
+		}
 		if !again {
-			return delivered, err
+			return delivered, seen, err
 		}
 	}
 	// Errorf rather than Fatalf: some callers read from a goroutine of their own.
 	t.Errorf("read: %d passes in a row came back with their window spent, before they could "+
 		"go out or with nothing held in the proxy, so none of them read anything", starvedPasses)
-	return nil, errors.New("read: every pass was starved of its window")
+	return nil, seen, errors.New("read: every pass was starved of its window")
 }
 
 // starvedPasses bounds how many times read runs a pass the machine starved. A machine
@@ -193,16 +212,16 @@ const starvedPasses = 20
 // pass is a single read, and whether the machine rather than the test decided how it came
 // out: it never went out, or it had its window spent with the proxy idle, whether on the
 // read itself or earlier, on the XGROUP that creates the groups.
-func pass(streams *redisstream.Streams, window time.Duration, sids []string) (delivered []transport.Delivery, again bool, err error) {
+func pass(streams *redisstream.Streams, window time.Duration, sids []string) (delivered []transport.Delivery, again, went bool, err error) {
 	sent := &passSent{}
 	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), passKey{}, sent), window)
 	defer cancel()
 	delivered, err = streams.Read(ctx, sids)
 	spent := errors.Is(err, transport.ErrWindowSpent) && sent.unprovoked()
 	if sent.reads.Load() == 0 {
-		return delivered, (len(delivered) == 0 && err == nil) || spent, err
+		return delivered, (len(delivered) == 0 && err == nil) || spent, false, err
 	}
-	return delivered, spent, err
+	return delivered, spent, true, err
 }
 
 // passKey carries a pass's own count through the client's hooks, so that passes running
@@ -887,14 +906,124 @@ func TestAnEmptyPassThatWentOutIsNotReadAgain(t *testing.T) {
 		reads := &countReads{}
 		f.rdb.AddHook(reads)
 
-		delivered, err := read(t, streams, "s1")
+		delivered, seen, err := readCounting(t, cutWindow, streams, "s1")
 		if err != nil || len(delivered) != 0 {
 			t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
 		}
-		if got := reads.sent.Load(); got != 1 {
-			t.Fatalf("an empty pass that went out was read %d times, want once", got)
+		if reads.sent.Load() == 0 {
+			t.Fatal("no pass went out, so there was no empty answer to repeat")
+		}
+		// Answers, not XREADGROUPs sent: a pass whose window ran out before it came back
+		// went out and is run again by design (#334), which a loaded machine does (#445).
+		if seen.answered != 1 {
+			t.Fatalf("an empty pass was answered %d times, want once", seen.answered)
 		}
 	})
+}
+
+// The machine's half of the same count (#445): a pass whose window is spent, before its
+// read goes out or before the answer comes back, is no answer, and read runs it again.
+// What must not be repeated is the empty answer that follows.
+func TestAnEmptyAnswerAfterASpentPassIsNotReadAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// fresh reads a stream nobody has read yet, so the pass starts with an XGROUP.
+		fresh bool
+		// spend is a new hook for each backend: a hook fires once.
+		spend func() spender
+	}{
+		{name: "before the read went out", fresh: true, spend: func() spender { return &spendBeforeRead{} }},
+		{name: "before the answer came back", spend: func() spender { return &spendFirstRead{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cutBackends(t, func(t *testing.T, f cutFleet) {
+				streams := f.fleet.streams(t, "inst-a")
+				if !tc.fresh {
+					if _, err := read(t, streams, "s1"); err != nil {
+						t.Fatalf("priming read: %v", err)
+					}
+				}
+				spend := tc.spend()
+				f.rdb.AddHook(spend)
+
+				delivered, seen, err := readCounting(t, cutWindow, streams, "s1")
+				if err != nil || len(delivered) != 0 {
+					t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
+				}
+				if !spend.fired() || seen.ran < 2 {
+					t.Fatalf("the spent pass was not run again (spent=%v, passes=%d)", spend.fired(), seen.ran)
+				}
+				if seen.answered != 1 {
+					t.Fatalf("an empty pass was answered %d times, want once", seen.answered)
+				}
+			})
+		})
+	}
+}
+
+// spender spends one pass's window, and says whether it has.
+type spender interface {
+	redis.Hook
+	fired() bool
+}
+
+// spendBeforeRead holds the XGROUPs that open the first pass on a fresh stream until the
+// pass's window is over, and then lets them through on a context of their own, so every
+// group exists and the pass ends without its read ever going out.
+type spendBeforeRead struct {
+	spent atomic.Bool
+	pass  atomic.Pointer[passSent]
+}
+
+func (h *spendBeforeRead) fired() bool { return h.spent.Load() }
+
+func (*spendBeforeRead) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *spendBeforeRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		sent, inPass := ctx.Value(passKey{}).(*passSent)
+		if !inPass || cmd.Name() != "xgroup" {
+			return next(ctx, cmd)
+		}
+		if h.spent.CompareAndSwap(false, true) {
+			h.pass.Store(sent)
+			<-ctx.Done()
+		}
+		if h.pass.Load() == sent {
+			return next(context.WithoutCancel(ctx), cmd)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (*spendBeforeRead) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// spendFirstRead keeps the first XREADGROUP a pass sends from coming back until its window
+// is over, the way a loaded machine delivers an answer after the deadline, and lets every
+// later one through. Only a pass's: the transport sends commands of its own outside them.
+type spendFirstRead struct{ spent atomic.Bool }
+
+func (h *spendFirstRead) fired() bool { return h.spent.Load() }
+
+func (*spendFirstRead) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *spendFirstRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if _, inPass := ctx.Value(passKey{}).(*passSent); inPass && cmd.Name() == "xreadgroup" && h.spent.CompareAndSwap(false, true) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (*spendFirstRead) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 // And however late the caller gets the CPU back: a pass that went out and found nothing,
@@ -910,12 +1039,17 @@ func TestAnEmptyPassWhoseCallerResumesLateIsNotReadAgain(t *testing.T) {
 		late := &resumeLate{}
 		f.rdb.AddHook(late)
 
-		delivered, err := read(t, streams, "s1")
+		delivered, seen, err := readCounting(t, cutWindow, streams, "s1")
 		if err != nil || len(delivered) != 0 {
 			t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
 		}
-		if got := late.reads.Load(); got != 1 {
-			t.Fatalf("an empty pass whose caller resumed after its window was read %d times, want once", got)
+		if late.reads.Load() == 0 {
+			t.Fatal("no pass went out, so no caller was kept waiting on one")
+		}
+		// Every pass is held past its window here, so one taken for spent is run again
+		// and held again, and read gives up instead of answering.
+		if seen.answered != 1 {
+			t.Fatalf("an empty pass whose caller resumed after its window was answered %d times, want once", seen.answered)
 		}
 	})
 }
