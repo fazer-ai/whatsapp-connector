@@ -5233,8 +5233,10 @@ func (s *Session) handle(rawEvent any) bool {
 		// owner's, is finished on a socket that can download it. Nothing else brings it
 		// back: the phone does not announce a dump twice.
 		go s.replayHistory()
-		// The same for a contact change the last connection could not publish.
-		s.publishQueuedContacts()
+		// The same for a contact change the last connection could not publish, and the
+		// whole book on this session's first connection: the queue that held it did not
+		// survive the previous owner.
+		s.contactsConnected()
 	case *waEvents.KeepAliveTimeout:
 		// The socket is open and the server stopped answering on it. Nobody else is going
 		// to say so for a while: whatsmeow's own patience here is KeepAliveMaxFailTime,

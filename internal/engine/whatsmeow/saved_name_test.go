@@ -4,7 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	wm "go.mau.fi/whatsmeow"
 
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
@@ -13,6 +18,7 @@ import (
 	waEvents "go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/fazer-ai/whatsapp-connector/internal/engine"
 	"github.com/fazer-ai/whatsapp-connector/internal/protocol"
 )
 
@@ -419,4 +425,158 @@ func TestAContactChangeFromThePreviousAccountIsNotWritten(t *testing.T) {
 		t.Error("a change of the previous account would still be written")
 	}
 	emission.Settle(nil)
+}
+
+// untilContacts reads past whatever else the session publishes, settling it, up to the
+// next contact.updated, which it returns unsettled.
+func untilContacts(t *testing.T, session *Session) *engine.Emission {
+	t.Helper()
+	for {
+		emission := next(t, session)
+		if emission.Type == protocol.EventContactUpdated {
+			return emission
+		}
+		if emission.Settle != nil {
+			emission.Settle(nil)
+		}
+	}
+}
+
+// renameOnThePhone files a name the way whatsmeow does before it dispatches the change,
+// and dispatches it.
+func renameOnThePhone(t *testing.T, session *Session, phone, name string) {
+	t.Helper()
+	saveContact(t, session, phone, "", name)
+	jid := waTypes.NewJID(phone, waTypes.DefaultUserServer)
+	if name == "" {
+		session.handle(&waEvents.Contact{JID: jid})
+		return
+	}
+	session.handle(&waEvents.Contact{JID: jid, Action: &waSyncAction.ContactAction{FullName: proto.String(name)}})
+}
+
+// The queue lives and dies with the session object. An instance that takes the account
+// over starts with none of it, and the book the previous owner could not publish reaches
+// the client from the new owner's first connection (#433).
+func TestTheBookThePreviousOwnerCouldNotPublishComesFromTheNextOne(t *testing.T) {
+	t.Parallel()
+
+	first, container := newTestSession(t, "5511999990001")
+	drain(t, first)
+	if err := first.current().Store.Contacts.PutAllContactNames(t.Context(), []waStore.ContactEntry{
+		{JID: waTypes.NewJID("5511999990101", waTypes.DefaultUserServer), FullName: "Ana da Silva"},
+	}); err != nil {
+		t.Fatalf("file the address book: %v", err)
+	}
+	first.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	settledUpdates(t, first, errors.New("the stream is down"))
+	if err := first.Close(); err != nil {
+		t.Fatalf("close the first owner: %v", err)
+	}
+
+	scoped := container.For(first.sid)
+	device, err := scoped.Device(t.Context())
+	if err != nil {
+		t.Fatalf("Device: %v", err)
+	}
+	second := newSession(t.Context(), first.sid, wm.NewClient(device, nil), scoped, MediaOptions{}, nil,
+		zerolog.Nop(), newLibraryLogger(zerolog.Nop(), first.sid))
+	t.Cleanup(func() { _ = second.Close() })
+
+	second.handle(&waEvents.Connected{})
+	emission := untilContacts(t, second)
+	contacts, _ := decode(t, emission.Payload)["contacts"].([]any)
+	only, _ := contacts[0].(map[string]any)
+	if len(contacts) != 1 || only["saved_name"] != "Ana da Silva" {
+		t.Errorf("the new owner published %v, want the book the first one could not", contacts)
+	}
+	emission.Settle(nil)
+
+	// Once per session, not once per connection: a reconnect is not a new owner.
+	second.handle(&waEvents.Connected{})
+	for {
+		select {
+		case extra := <-second.Events():
+			if extra.Type == protocol.EventContactUpdated {
+				t.Fatalf("a reconnect published the book again: %s", extra.Payload)
+			}
+			if extra.Settle != nil {
+				extra.Settle(nil)
+			}
+			continue
+		case <-time.After(100 * time.Millisecond):
+		}
+		break
+	}
+}
+
+// A connection that comes up while an attempt is still waiting on the stream is what that
+// attempt retries on when it fails, and the retry is dated when the change was learned,
+// not when it finally went out.
+func TestAConnectionDuringAFailingAttemptIsTheRetry(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	var clock atomic.Int64
+	clock.Store(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC).UnixMilli())
+	session.wallClock = func() time.Time { return time.UnixMilli(clock.Load()) }
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990101", "Ana Compras")
+	attempt := next(t, session)
+
+	// An hour passes before the stream answers, and the retry goes out after it.
+	clock.Add(time.Hour.Milliseconds())
+	session.handle(&waEvents.Connected{})
+	attempt.Settle(errors.New("the stream is down"))
+
+	retry := untilContacts(t, session)
+	contacts, _ := decode(t, retry.Payload)["contacts"].([]any)
+	first, _ := contacts[0].(map[string]any)
+	if first["saved_name"] != "Ana Compras" {
+		t.Errorf("the retry published %v, want the change that failed", first)
+	}
+	if retry.At != attempt.At {
+		t.Errorf("the retry is dated %d, want %d, when the change was learned", retry.At, attempt.At)
+	}
+	retry.Settle(nil)
+}
+
+// A book read while changes wait behind it already holds them, and they are not published
+// after it: the client would see a contact go back to an older name before it settles. A
+// name taken from somebody the book does not list is the exception, since the book cannot
+// say it.
+func TestTheBookDoesNotRollBackAChangeItAlreadyHolds(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	saveContact(t, session, "5511999990102", "", "Bia")
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session) // the worker waits here while the rest queues behind it
+
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	renameOnThePhone(t, session, "5511999990101", "Ana B")
+	renameOnThePhone(t, session, "5511999990101", "Ana C")
+	renameOnThePhone(t, session, "5511999990102", "")
+	held.Settle(nil)
+
+	book := contactUpdates(t, session)
+	names := map[string]any{}
+	for _, contact := range book {
+		party, _ := contact["party"].(map[string]any)
+		phone, _ := party["phone"].(string)
+		names[phone] = contact["saved_name"]
+	}
+	if names["5511999990101"] != "Ana C" || names["5511999990103"] != "Carla" {
+		t.Fatalf("the book published %v, want the names the store holds now", names)
+	}
+	if _, listed := names["5511999990102"]; listed {
+		t.Fatalf("the book lists a contact whose name was taken away: %v", names)
+	}
+	cleared := contactUpdates(t, session)
+	party, _ := cleared[0]["party"].(map[string]any)
+	if saved, present := cleared[0]["saved_name"]; party["phone"] != "5511999990102" || !present || saved != nil {
+		t.Errorf("after the book came %v, want the name taken from the contact it does not list", cleared)
+	}
+	quiet(t, session, "the renames the book already holds were published after it")
 }
