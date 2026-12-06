@@ -401,6 +401,13 @@ theirs, and the connector is always upgraded first.
   Providers that cannot accept a caller-supplied id use `client_ref` instead.
 - Media bytes never travel in a frame. Inbound media carries a `media_ref` the
   client fetches over HTTP; outbound media carries a URL the connector fetches.
+- Some fields of a media body exist only on the kinds WhatsApp has somewhere to put
+  them: a `caption` on an image, a video or a document, a `width` and `height` on an
+  image, a video or a sticker, a `waveform` on an audio. Outbound, the field on any other
+  kind is refused (`invalid_payload`) rather than dropped, since dropping it would report
+  a send that lost what the caller wrote, and the schema says the same so a client that
+  validates a command finds out before it sends. Null, an empty `caption`, a zero size
+  and an empty `waveform` read as the field left out.
 - `voice_note` on an outbound audio is honoured only for opus in an Ogg container, the
   one format WhatsApp's Android client plays as a voice note: any other format sent with
   the flag plays on WhatsApp Web and fails on Android with "something is wrong with the
