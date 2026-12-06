@@ -33,6 +33,9 @@ func TestACardIsPublishedWithEveryPartAnAgentReads(t *testing.T) {
 		text    string
 		footer  string
 		buttons []button
+		// listLabel is what the button that opens the list says, and empty when the card
+		// should carry none at all (#429).
+		listLabel string
 	}{
 		{
 			name: "buttons", kind: "buttons",
@@ -119,6 +122,7 @@ func TestACardIsPublishedWithEveryPartAnAgentReads(t *testing.T) {
 				{"text": "Plano A"},
 				{"text": "Plano B"},
 			},
+			listLabel: "Opções",
 		},
 		{
 			// What a business's template looks like once Meta has turned it into an
@@ -154,7 +158,47 @@ func TestACardIsPublishedWithEveryPartAnAgentReads(t *testing.T) {
 				},
 			}},
 			title: "Escolha o horário", text: "Horários disponíveis para sexta", footer: "Clínica Exemplo",
-			buttons: []button{{"text": "09:00"}, {"text": "10:00"}, {"text": "14:00"}},
+			buttons:   []button{{"text": "09:00"}, {"text": "10:00"}, {"text": "14:00"}},
+			listLabel: "Ver horários",
+		},
+		{
+			// A list whose sender wrote no label: the client draws its own, so nothing is
+			// published rather than an empty string that reads as a label.
+			name: "a list with no label", kind: "list",
+			body: &waE2E.Message{ListMessage: &waE2E.ListMessage{
+				Description: proto.String("Escolha um plano"),
+				Sections:    []*waE2E.ListMessage_Section{{Rows: []*waE2E.ListMessage_Row{{Title: proto.String("Plano A")}}}},
+			}},
+			text: "Escolha um plano", buttons: []button{{"text": "Plano A"}},
+		},
+		{
+			// Two selects are two buttons, and the card has room for one label: the first
+			// one the customer sees, rather than whichever the loop met last.
+			name: "an interactive card with two lists", kind: "interactive",
+			body: &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+				Body: &waE2E.InteractiveMessage_Body{Text: proto.String("Escolha o turno")},
+				InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+						{Name: proto.String("single_select"), ButtonParamsJSON: proto.String(`{"title":"Manhã","sections":[{"rows":[{"title":"09:00"}]}]}`)},
+						{Name: proto.String("single_select"), ButtonParamsJSON: proto.String(`{"sections":[{"rows":[{"title":"14:00"}]}]}`)},
+					},
+				}},
+			}},
+			text: "Escolha o turno", buttons: []button{{"text": "09:00"}, {"text": "14:00"}}, listLabel: "Manhã",
+		},
+		{
+			// The interactive list's label is the select's title, and one without a title
+			// has none to publish.
+			name: "an interactive list with no title", kind: "interactive",
+			body: &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+				Body: &waE2E.InteractiveMessage_Body{Text: proto.String("Escolha um plano")},
+				InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+						{Name: proto.String("single_select"), ButtonParamsJSON: proto.String(`{"sections":[{"rows":[{"title":"Plano A"}]}]}`)},
+					},
+				}},
+			}},
+			text: "Escolha um plano", buttons: []button{{"text": "Plano A"}},
 		},
 		{
 			// Nothing but a button is still something the customer was asked to tap.
@@ -181,6 +225,12 @@ func TestACardIsPublishedWithEveryPartAnAgentReads(t *testing.T) {
 				if got != want {
 					t.Errorf("%s is %q, want %q", field, got, want)
 				}
+			}
+			label, published := content["list_label"]
+			if tc.listLabel == "" && published {
+				t.Errorf("list_label is %v on a card that has no list label", label)
+			} else if tc.listLabel != "" && label != tc.listLabel {
+				t.Errorf("list_label is %v, want %q", label, tc.listLabel)
 			}
 			buttons, _ := content["buttons"].([]any)
 			if len(buttons) != len(tc.buttons) {

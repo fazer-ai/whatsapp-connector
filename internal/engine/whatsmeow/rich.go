@@ -104,6 +104,9 @@ func interactiveCard(interactive *waE2E.InteractiveMessage) card {
 	content.Body = interactive.GetBody().GetText()
 	content.Footer = interactive.GetFooter().GetText()
 	for _, button := range interactive.GetNativeFlowMessage().GetButtons() {
+		if content.ListLabel == "" && button.GetName() == "single_select" {
+			content.ListLabel = selectLabel(button)
+		}
 		for _, rendered := range nativeFlowButtons(button) {
 			content.Buttons = labelled(content.Buttons, rendered)
 		}
@@ -141,6 +144,7 @@ func listCard(list *waE2E.ListMessage) card {
 	content.Title = list.GetTitle()
 	content.Body = list.GetDescription()
 	content.Footer = list.GetFooterText()
+	content.ListLabel = list.GetButtonText()
 	for _, section := range list.GetSections() {
 		for _, row := range section.GetRows() {
 			content.Buttons = labelled(content.Buttons, protocol.RichButton{Text: row.GetTitle()})
@@ -193,6 +197,18 @@ func nativeFlowButtons(button *waE2E.InteractiveMessage_NativeFlowMessage_Native
 		// what the customer saw, under whichever key this one keeps it.
 		return []protocol.RichButton{{Text: firstOf(params.DisplayText, params.Title, params.FlowCTA)}}
 	}
+}
+
+// selectLabel is what the button that opens a single select says: its title, which is
+// where WhatsApp keeps the label the sender wrote.
+func selectLabel(button *waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton) string {
+	var params struct {
+		Title string `json:"title"`
+	}
+	if json.Unmarshal([]byte(button.GetButtonParamsJSON()), &params) != nil {
+		return ""
+	}
+	return params.Title
 }
 
 // labelled adds a button that has a label. One without is nothing anybody can read, and a

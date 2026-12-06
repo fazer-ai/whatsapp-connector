@@ -465,6 +465,10 @@ type RichContent struct {
 	Body    string       `json:"body,omitempty"`
 	Footer  string       `json:"footer,omitempty"`
 	Buttons []RichButton `json:"buttons,omitempty"`
+	// ListLabel is what the button that opens a list says ("Ver horários"), written by
+	// the sender: on a card of kind `list`, and on an interactive one whose list is a
+	// single select. Absent when the sender wrote none, so the client draws its own (#429).
+	ListLabel string `json:"list_label,omitempty"`
 	// Product is the catalog product a card of kind `product` is. Present, even empty,
 	// on every such card: an empty one is a product WhatsApp sent nothing readable about,
 	// which a client still shows as a product to look up on the phone.
