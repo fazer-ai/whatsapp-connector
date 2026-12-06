@@ -190,12 +190,16 @@ func (m *Media) answerable(offer string) error {
 	if err := probe.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadSDP, err)
 	}
-	if _, err := probe.CreateAnswer(nil); err != nil {
+	answer, err := probe.CreateAnswer(nil)
+	if err != nil {
 		// An offer pion takes and cannot answer is one with no codec in common, which is
 		// the browser's offer being unusable, not this side failing.
 		return fmt.Errorf("%w: %w", ErrBadSDP, err)
 	}
-	return nil
+	// Since pion 4.2.29 an offer with no codec in common is answered rather than refused,
+	// with its audio rejected the way RFC 3264 rejects a medium: port zero. Read from the
+	// answer, it holds whichever way pion goes.
+	return acceptedAudio(answer.SDP)
 }
 
 // acceptable is whether the browser's answer to one of this side's offers can be applied.
