@@ -299,26 +299,48 @@ func TestChangesOfOnePatchLeaveBothRowsWithTheNewest(t *testing.T) {
 
 // A change reported after the store moved past it under its own address leaves the other
 // row alone, instead of putting a name there that the change after it has to take back.
+// That holds as well for a row this session wrote a name into before: a later change
+// replaced that name, so the row is not holding it for this one.
 func TestAStaleChangeWritesNothing(t *testing.T) {
 	t.Parallel()
 
-	session, _ := newTestSession(t, "5511999990001")
-	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
-	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
-	for _, row := range []waTypes.JID{phone, lid} {
-		if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
-			t.Fatalf("file %s: %v", row, err)
-		}
-	}
-	knownPair(t, session, phone, lid)
-	drain(t, session)
+	for _, tc := range []struct {
+		name string
+		// before is a rename under the LID, filed under the number by this session,
+		// ahead of the patch.
+		before string
+	}{
+		{name: "a row only whatsmeow wrote"},
+		{name: "a row this session wrote into before", before: "Um"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := session.current().Store.Contacts.PutContactName(t.Context(), phone, "", "Dois"); err != nil {
-		t.Fatalf("file the number: %v", err)
-	}
-	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Um")}})
-	if got := savedUnder(t, session, lid); got != "Velho" {
-		t.Fatalf("a change the store had moved past wrote %q under the LID", got)
+			session, _ := newTestSession(t, "5511999990001")
+			phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+			lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+			for _, row := range []waTypes.JID{phone, lid} {
+				if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+					t.Fatalf("file %s: %v", row, err)
+				}
+			}
+			knownPair(t, session, phone, lid)
+			drain(t, session)
+			want := "Velho"
+			if tc.before != "" {
+				renameUnder(t, session, lid, tc.before)
+				contactUpdates(t, session)
+				want = tc.before
+			}
+
+			if err := session.current().Store.Contacts.PutContactName(t.Context(), phone, "", "Tres"); err != nil {
+				t.Fatalf("file the number: %v", err)
+			}
+			session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Dois")}})
+			if got := savedUnder(t, session, lid); got != want {
+				t.Fatalf("a change the store had moved past wrote %q under the LID, want %q left", got, want)
+			}
+		})
 	}
 }
 
@@ -391,5 +413,33 @@ func TestSupersedeKeepsAChangeOfSomebodyElse(t *testing.T) {
 				t.Fatalf("supersede kept %v, want %d", got, tc.kept)
 			}
 		})
+	}
+}
+
+// What this session wrote into a row is remembered for one account. After the account
+// changes, a row holding that name is the new account's store speaking, and a change that
+// the row has moved past is stale like any other.
+func TestARowWrittenForAnotherAccountDoesNotMakeAChangeCurrent(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	lid := waTypes.NewJID("902001", waTypes.HiddenUserServer)
+	for _, row := range []waTypes.JID{phone, lid} {
+		if err := session.current().Store.Contacts.PutContactName(t.Context(), row, "", "Velho"); err != nil {
+			t.Fatalf("file %s: %v", row, err)
+		}
+	}
+	knownPair(t, session, phone, lid)
+	drain(t, session)
+	renameUnder(t, session, lid, "Um") // written under the number here, and remembered
+	contactUpdates(t, session)
+
+	session.aliases.forget()
+	knownPair(t, session, phone, lid)
+	drain(t, session)
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Dois")}})
+	if got := savedUnder(t, session, lid); got != "Um" {
+		t.Fatalf("a change the number's row had moved past wrote %q under the LID", got)
 	}
 }
