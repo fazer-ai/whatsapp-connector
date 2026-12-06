@@ -86,7 +86,6 @@ func TestASpuriousDisconnectOnASocketTheClientNoLongerHoldsDispatchesNothing(t *
 		handshake := waSocket.NewNoiseHandshake()
 		handshake.Start(waSocket.NoiseStartPattern, waSocket.WAConnHeader)
 		orphan, err := handshake.Finish(
-			ctx,
 			waSocket.NewFrameSocket(nil, nil),
 			func(context.Context, []byte) {},
 			//nolint:staticcheck // SA1019: "dangerous" is a warning about production callers, and

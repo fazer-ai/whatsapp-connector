@@ -82,8 +82,8 @@ var fenced = []struct {
 		name:   "ChatSettingsStore",
 		iface:  reflect.TypeOf((*store.ChatSettingsStore)(nil)).Elem(),
 		build:  func(f *Fence) any { return fencedChatSettings{fence: f} },
-		reads:  []string{"GetChatSettings"},
-		writes: []string{"PutMutedUntil", "PutPinned", "PutArchived"},
+		reads:  []string{"GetChatSettings", "GetWASARootSecretID"},
+		writes: []string{"PutMutedUntil", "PutPinned", "PutArchived", "PutWASARootSecretID"},
 	},
 	{
 		name:   "MsgSecretStore",

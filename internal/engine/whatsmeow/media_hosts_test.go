@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -88,12 +89,36 @@ func mediaHost(t *testing.T, body []byte, asked *atomic.Int64) *httptest.Server 
 	return host
 }
 
-// A host that serves bytes the message does not describe is skipped for the next one, and
-// the next one's good file is kept. whatsmeow walks the hosts writing into the one file it
-// was handed without rewinding or truncating between them, so the good transfer used to be
-// appended to the bad one, the MAC was read from the wrong offset, and a file that was
-// never wrong was announced as corrupt for good (#90). A second attempt on a clean file
-// does not help: it walks the same hosts into the same trap.
+// cutHost is a media host that sends the first half of the body it promised and then drops
+// the connection: a transfer that fails after writing, which is what whatsmeow still moves
+// on to the next host for.
+func cutHost(t *testing.T, body []byte, asked *atomic.Int64) *httptest.Server {
+	t.Helper()
+	host := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body[:len(body)/2])
+		w.(http.Flusher).Flush()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(host.Close)
+	return host
+}
+
+// A host whose transfer fails after it wrote is skipped for the next one, and the next
+// one's good file is kept. whatsmeow walks the hosts writing into the one file it was
+// handed without rewinding or truncating between them, so the good transfer used to be
+// appended to the half the first host wrote, the MAC was read from the wrong offset, and a
+// file that was never wrong was announced as corrupt for good (#90). A second attempt on a
+// clean file does not help: it walks the same hosts into the same trap.
+//
+// The host here cuts the connection rather than serving wrong bytes: since the pin of
+// #435, whatsmeow ends the walk on a file whose MAC or hash does not check out, and the
+// failures that still move on to the next host are the ones a transfer meets on the way.
 func TestAGoodHostAfterABadOneIsKeptAsServed(t *testing.T) {
 	t.Parallel()
 
@@ -101,8 +126,7 @@ func TestAGoodHostAfterABadOneIsKeptAsServed(t *testing.T) {
 	session.download = downloadOverClient
 	sealed := sealImage(t, bytes.Repeat([]byte("jpeg"), 4096))
 	var badAsked, goodAsked atomic.Int64
-	bad := append(bytes.Repeat([]byte{0x55}, len(sealed.body)/2), sealed.body[:10]...)
-	mediaHosts(t, session, mediaHost(t, bad, &badAsked), mediaHost(t, sealed.body, &goodAsked))
+	mediaHosts(t, session, cutHost(t, sealed.body, &badAsked), mediaHost(t, sealed.body, &goodAsked))
 
 	emissions, acknowledged := deliverAll(t, session, mediaEvent("3EB0HOSTS", &waE2E.Message{ImageMessage: sealed.message}))
 	if !acknowledged {
@@ -118,13 +142,14 @@ func TestAGoodHostAfterABadOneIsKeptAsServed(t *testing.T) {
 	if got := goodAsked.Load(); got != 1 {
 		t.Errorf("the good host was asked %d times, want once", got)
 	}
-	if got := badAsked.Load(); got != 1 {
-		t.Errorf("the bad host was asked %d times, want once", got)
+	if got := badAsked.Load(); got < 1 {
+		t.Errorf("the bad host was never asked, so the walk this test is about did not happen")
 	}
 }
 
-// The verdict stays honest: a file every host serves wrong is announced as corrupt, after
-// one walk of the hosts and not two.
+// The verdict stays honest: a file served wrong is announced as corrupt, after one request
+// and not a walk of the hosts. Since the pin of #435, whatsmeow treats a MAC or a hash that
+// does not check out as the file's verdict rather than the host's, and asks no other host.
 func TestAFileEveryHostServesWrongIsCorrupt(t *testing.T) {
 	t.Parallel()
 
@@ -147,8 +172,8 @@ func TestAFileEveryHostServesWrongIsCorrupt(t *testing.T) {
 	if failure.Reason != reasonCorrupt {
 		t.Fatalf("the reason is %q, want %q", failure.Reason, reasonCorrupt)
 	}
-	if got := asked.Load(); got != 2 {
-		t.Errorf("the hosts were asked %d times in all, want one walk of two", got)
+	if got := asked.Load(); got != 1 {
+		t.Errorf("the hosts were asked %d times in all, want the one request that served it wrong", got)
 	}
 }
 

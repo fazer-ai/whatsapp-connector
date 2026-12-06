@@ -218,22 +218,23 @@ var upstreamDefects = []upstreamDefect{
 		restingOn: "the `4 stages` in `sendCeiling`, internal/engine/whatsmeow/send.go",
 	},
 	{
-		issue: "fazer-ai/whatsapp-connector#207",
-		file:  "socket/noisesocket.go",
-		// NoiseSocket.Stop clears the callback with no lock at all, while FrameSocket.Close
-		// reads the same field holding fs.lock. Locking one side of a pair synchronises
-		// nothing, which is why the race detector names these two lines and not others.
-		stillThere: []string{"ns.fs.OnDisconnect = nil"},
-		absent:     []string{"Lock()"},
-		enclosing:  "func (ns *NoiseSocket) Stop(",
-		what:       "the unsynchronised write to fs.OnDisconnect",
-	},
-	{
-		issue:      "fazer-ai/whatsapp-connector#207",
-		file:       "socket/framesocket.go",
-		stillThere: []string{"fs.lock.Lock()", "if fs.OnDisconnect != nil {"},
-		enclosing:  "func (fs *FrameSocket) Close(",
-		what:       "the read of fs.OnDisconnect under fs.lock",
+		issue: "fazer-ai/whatsapp-connector#49",
+		file:  "client.go",
+		// A node taken off a connection's queue after that connection closed is dropped
+		// rather than handled. This is what closed #49 at the pin of #435: a presence queued
+		// behind a slow handler used to be dispatched after the reconnection and published
+		// as the new connection's. The check is read before the handler runs, so what is
+		// asserted is the order.
+		inOrder: []string{
+			"case node := <-queue:",
+			"if connCtx.Err() != nil {",
+			"cli.nodeHandlers[node.Tag](evtCtx, node)",
+		},
+		enclosing: "func (cli *Client) handlerQueueLoop(",
+		what:      "a node from a closed connection being dropped before its handler runs",
+		reliedOn:  true,
+		restingOn: "the presence freshness in internal/engine/whatsmeow/presence.go, which cannot " +
+			"tell a node of the old connection from one of the new (#49)",
 	},
 	{
 		issue: "fazer-ai/whatsapp-connector#74",
@@ -270,7 +271,7 @@ var upstreamDefects = []upstreamDefect{
 		// a dial holds the lock -- had stopped being true. Both halves are named because
 		// both are held: the handshake ends on its own at twenty seconds, and the dial
 		// ends on ours (dialceiling.go), so the hold is bounded now rather than absent.
-		inOrder:   []string{"fs.Connect(ctx)", "cli.doHandshake(ctx, fs,"},
+		inOrder:   []string{"fs.Connect(ctx)", "cli.doHandshake(fs,"},
 		enclosing: "func (cli *Client) unlockedConnect(",
 		what: "the dial and the handshake being the work that runs inside the body the " +
 			"write lock holds, which is what makes the hold last as long as they do",
