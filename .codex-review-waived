@@ -601,3 +601,7 @@ internal/engine/whatsmeow/referral.go: Reject malformed IPv4 hosts in referral U
 internal/engine/whatsmeow/referral.go: Match browser handling of numeric referral hosts  # PR#432 r13: same decision, no copy of a browser's host parser
 internal/engine/whatsmeow/contactbook.go: Propagate names cleared while the client was offline  # deferred to #440 (PR#439 r1)
 internal/engine/whatsmeow/contactbook.go: Bound name enrichment for the whole group roster  # deferred to #441 (PR#439 r1)
+internal/engine/whatsmeow/contactbook.go: Use a consistent snapshot when reconciling queued renames  # deferred to #442 (PR#439 r3)
+internal/engine/whatsmeow/contactbook.go: Preserve live name changes across phone and LID rows  # deferred to #442 (PR#439 r3)
+internal/engine/whatsmeow/addressing.go: Date typing indicators before looking up the saved name  # deferred to #443 (PR#439 r3)
+internal/engine/whatsmeow/contactbook.go: Synchronize tests with the first-connection book read  # PR#439 r3: make check runs the package under -race and stays green; an empty book reads the store once and publishes nothing

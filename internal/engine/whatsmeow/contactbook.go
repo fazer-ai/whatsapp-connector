@@ -235,6 +235,13 @@ func (s *Session) contactWorker() {
 // publishContactJob publishes one job and reports whether all of it reached the stream.
 func (s *Session) publishContactJob(job *contactJob) bool {
 	claim := func() bool { return s.aliases.learning() == job.generation }
+	if job.generation != s.aliases.learning() {
+		// A job left over from an account the session no longer has, dropped before it
+		// does anything: a book would read the next account's store, and its compaction
+		// below would take that account's changes out of the queue for a publish the
+		// claim then refuses.
+		return true
+	}
 	if !job.book {
 		return s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim)
 	}

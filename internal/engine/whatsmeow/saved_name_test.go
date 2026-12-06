@@ -580,3 +580,27 @@ func TestTheBookDoesNotRollBackAChangeItAlreadyHolds(t *testing.T) {
 	}
 	quiet(t, session, "the renames the book already holds were published after it")
 }
+
+// A book a previous account left in the queue does not take the next account's changes
+// with it: it is dropped as it reaches the head, and the change behind it goes out.
+func TestABookFromThePreviousAccountDoesNotSwallowTheNextOnesChanges(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	renameOnThePhone(t, session, "5511999990101", "Ana Compras")
+	held := next(t, session)
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	held.Settle(nil)
+	book := next(t, session)
+	book.Settle(errors.New("the stream is down"))
+
+	// The account changes, and the next one's phone renames somebody.
+	session.aliases.forget()
+	renameOnThePhone(t, session, "5511999990102", "Bia")
+	contacts := contactUpdates(t, session)
+	party, _ := contacts[0]["party"].(map[string]any)
+	if len(contacts) != 1 || party["phone"] != "5511999990102" || contacts[0]["saved_name"] != "Bia" {
+		t.Errorf("the next account's change came out as %v", contacts)
+	}
+}
