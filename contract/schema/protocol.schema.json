@@ -363,9 +363,21 @@
         "entry_point": { "description": "where WhatsApp says the conversation started, which it reports on first-contact messages with or without an ad", "oneOf": [{ "$ref": "#/definitions/entry_point" }, { "type": "null" }] },
         "client_ref": { "type": ["string", "null"], "description": "echo correlation token for providers that cannot accept a caller-supplied id" },
         "ephemeral": { "type": ["integer", "null"], "description": "disappearing-message expiration in seconds" },
+        "association": { "description": "the message this one was sent with: the album it is an item of, or the standard copy it is the HD copy of. Absent on every other message", "oneOf": [{ "$ref": "#/definitions/association" }, { "type": "null" }] },
         "raw": { "type": ["object", "null"], "description": "provider node, kept for the rich parser and for debugging" }
       },
       "required": ["id", "chat", "from_me", "timestamp", "content"],
+      "additionalProperties": true
+    },
+
+    "association": {
+      "type": "object",
+      "description": "how a media message is tied to another one WhatsApp sent it with",
+      "properties": {
+        "kind": { "enum": ["hd_copy", "album_item"], "description": "`hd_copy`: a higher-quality copy of the photo or video parent_id names. `album_item`: one item of the album parent_id names" },
+        "parent_id": { "type": "string", "minLength": 1, "description": "the id of the message this one points at, in the same chat" }
+      },
+      "required": ["kind", "parent_id"],
       "additionalProperties": true
     },
 

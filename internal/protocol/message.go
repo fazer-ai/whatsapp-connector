@@ -77,7 +77,30 @@ type InboundMessage struct {
 	// Ephemeral is the disappearing-message expiration in seconds, zero when the chat
 	// is not on a timer.
 	Ephemeral uint32 `json:"ephemeral,omitempty"`
+	// Association ties a media message to another one WhatsApp sent it with: an item of
+	// an album, or the HD copy of a photo or video sent right after its standard copy.
+	// Absent on every other message.
+	Association *Association `json:"association,omitempty"`
 }
+
+// Association is what WhatsApp says a message belongs to. ParentID names the message it
+// points at: the album's marker for an album item, the standard copy for an HD copy.
+type Association struct {
+	Kind     AssociationKind `json:"kind"`
+	ParentID string          `json:"parent_id"`
+}
+
+// AssociationKind is how a message is tied to its parent.
+type AssociationKind string
+
+// The association kinds.
+const (
+	// AssociationHDCopy is a higher-quality copy of a photo or video, sent under its own
+	// id right after the standard copy it names.
+	AssociationHDCopy AssociationKind = "hd_copy"
+	// AssociationAlbumItem is one photo or video of an album.
+	AssociationAlbumItem AssociationKind = "album_item"
+)
 
 // Referral is the Click-to-WhatsApp ad behind a message. The fields are the Cloud API
 // referral's, except that the ad's headline is `title` and its picture is
@@ -636,6 +659,9 @@ var AllMediaKinds = []MediaKind{MediaImage, MediaVideo, MediaAudio, MediaDocumen
 
 // AllAdMediaTypes lists every creative a Click-to-WhatsApp ad can be run with.
 var AllAdMediaTypes = []AdMediaType{AdMediaImage, AdMediaVideo}
+
+// AllAssociationKinds lists every way a message can be tied to another one.
+var AllAssociationKinds = []AssociationKind{AssociationHDCopy, AssociationAlbumItem}
 
 // AllMediaRefKinds lists every way a media reference can say where a file is.
 var AllMediaRefKinds = []MediaRefKind{MediaRefURL, MediaRefConnectorBlob, MediaRefUazapiMessage}

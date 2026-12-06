@@ -158,6 +158,7 @@ func (s *Session) inboundOf(event *waEvents.Message, render renderBody) (protoco
 // saying the body may render next time, which a live message answers by withholding its
 // acknowledgement so WhatsApp sends it again.
 func withBody(message *protocol.InboundMessage, event *waEvents.Message, render renderBody) (missingFile, bool) {
+	event, association := openAssociated(event)
 	// Asked for last, once every question about the envelope has been answered.
 	said, ok := render(event)
 	if !ok {
@@ -171,7 +172,57 @@ func withBody(message *protocol.InboundMessage, event *waEvents.Message, render 
 	message.Referral = referralOf(said.context)
 	message.EntryPoint = entryPointOf(said.context)
 	message.Ephemeral = said.context.GetExpiration()
+	message.Association = association
 	return said.missing, true
+}
+
+// openAssociated takes out the message WhatsApp wrapped in `associatedChildMessage`, which
+// is how it sends each item of an album and the HD copy of a photo or video, and says what
+// the wrapper tied it to (#438). whatsmeow's own unwrapping does not open this one, and
+// left closed it has no arm a renderer knows: every album item and every HD copy went out
+// as a placeholder.
+//
+// A copy of the event, because the event is whatsmeow's, and what it carries is read again
+// by whatever handles it next.
+func openAssociated(event *waEvents.Message) (*waEvents.Message, *protocol.Association) {
+	inner := event.Message.GetAssociatedChildMessage().GetMessage()
+	if inner == nil {
+		return event, nil
+	}
+	opened := *event
+	opened.Message = inner
+	// Inside first: that is where WhatsApp puts it. The wrapper's own is asked too, since
+	// both are a message's context and nothing says it could not be there.
+	tie := inner.GetMessageContextInfo().GetMessageAssociation()
+	if tie == nil {
+		tie = event.Message.GetMessageContextInfo().GetMessageAssociation()
+	}
+	return &opened, associationOf(tie)
+}
+
+// associationOf is the contract's reading of a WhatsApp association: the two kinds a
+// client acts on, with the message they point at. Any other kind, or one that names no
+// message, is no association to publish, and the message goes out as it would alone.
+func associationOf(tie *waE2E.MessageAssociation) *protocol.Association {
+	parent := tie.GetParentMessageKey().GetID()
+	if parent == "" {
+		return nil
+	}
+	var kind protocol.AssociationKind
+	switch tie.GetAssociationType() {
+	case waE2E.MessageAssociation_MEDIA_ALBUM:
+		kind = protocol.AssociationAlbumItem
+	case waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD,
+		waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_HEVC_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_ORIGINAL_IMAGE_DUAL_UPLOAD,
+		waE2E.MessageAssociation_ORIGINAL_VIDEO_DUAL_UPLOAD:
+		kind = protocol.AssociationHDCopy
+	default:
+		return nil
+	}
+	return &protocol.Association{Kind: kind, ParentID: parent}
 }
 
 // envelopeOf is everything about an inbound message except what was said in it, which is
