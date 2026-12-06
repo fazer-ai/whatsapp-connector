@@ -132,14 +132,46 @@
       },
       "required": ["type", "kind"],
       "additionalProperties": true,
-      "if": { "properties": { "video_note": { "const": true } }, "required": ["video_note"] },
-      "then": {
-        "description": "a video note is a video, and the circle has nowhere to show a caption",
-        "properties": {
-          "kind": { "const": "video" },
-          "caption": { "anyOf": [{ "type": "null" }, { "type": "string", "maxLength": 0 }] }
+      "allOf": [
+        {
+          "if": { "properties": { "video_note": { "const": true } }, "required": ["video_note"] },
+          "then": {
+            "description": "a video note is a video, and the circle has nowhere to show a caption",
+            "properties": {
+              "kind": { "const": "video" },
+              "caption": { "anyOf": [{ "type": "null" }, { "type": "string", "maxLength": 0 }] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["audio", "sticker"] } }, "required": ["kind"] },
+          "then": {
+            "description": "an audio, voice note or not, and a sticker have nowhere to put a caption",
+            "properties": {
+              "caption": { "anyOf": [{ "type": "null" }, { "type": "string", "maxLength": 0 }] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["audio", "document"] } }, "required": ["kind"] },
+          "then": {
+            "description": "an audio has no picture and a document is described by its name, so neither carries a size",
+            "properties": {
+              "width": { "anyOf": [{ "type": "null" }, { "const": 0 }] },
+              "height": { "anyOf": [{ "type": "null" }, { "const": 0 }] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "not": { "const": "audio" } } }, "required": ["kind"] },
+          "then": {
+            "description": "only an audio's bubble draws a waveform",
+            "properties": {
+              "waveform": { "anyOf": [{ "type": "null" }, { "type": "array", "maxItems": 0 }] }
+            }
+          }
         }
-      }
+      ]
     },
 
     "content_location": {
