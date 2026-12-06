@@ -177,8 +177,9 @@ func readWithin(t testing.TB, window time.Duration, streams *redisstream.Streams
 	return delivered, err
 }
 
-// passes is what readCounting saw: every pass it ran, and the ones Read came back from
-// with an answer rather than an error. A pass the machine starved is run again and is no
+// passes is what readCounting saw: every pass it ran, and the ones that sent a read and
+// came back from it without an error. A pass whose window was gone before the read went
+// out returns nothing and no error, and is no answer either. A pass the machine starved is run again and is no
 // answer; a second answer is a pass that should have been the last (#445).
 type passes struct{ ran, answered int }
 
@@ -188,9 +189,9 @@ func readCounting(t testing.TB, window time.Duration, streams *redisstream.Strea
 	t.Helper()
 	var seen passes
 	for range starvedPasses {
-		delivered, again, err := pass(streams, window, sids)
+		delivered, again, went, err := pass(streams, window, sids)
 		seen.ran++
-		if err == nil {
+		if went && err == nil {
 			seen.answered++
 		}
 		if !again {
@@ -211,16 +212,16 @@ const starvedPasses = 20
 // pass is a single read, and whether the machine rather than the test decided how it came
 // out: it never went out, or it had its window spent with the proxy idle, whether on the
 // read itself or earlier, on the XGROUP that creates the groups.
-func pass(streams *redisstream.Streams, window time.Duration, sids []string) (delivered []transport.Delivery, again bool, err error) {
+func pass(streams *redisstream.Streams, window time.Duration, sids []string) (delivered []transport.Delivery, again, went bool, err error) {
 	sent := &passSent{}
 	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), passKey{}, sent), window)
 	defer cancel()
 	delivered, err = streams.Read(ctx, sids)
 	spent := errors.Is(err, transport.ErrWindowSpent) && sent.unprovoked()
 	if sent.reads.Load() == 0 {
-		return delivered, (len(delivered) == 0 && err == nil) || spent, err
+		return delivered, (len(delivered) == 0 && err == nil) || spent, false, err
 	}
-	return delivered, spent, err
+	return delivered, spent, true, err
 }
 
 // passKey carries a pass's own count through the client's hooks, so that passes running
@@ -920,43 +921,100 @@ func TestAnEmptyPassThatWentOutIsNotReadAgain(t *testing.T) {
 	})
 }
 
-// The machine's half of the same count (#445): a pass whose window is spent before its
-// answer comes back is no answer, and read runs it again. What must not be repeated is the
-// empty answer that follows.
+// The machine's half of the same count (#445): a pass whose window is spent, before its
+// read goes out or before the answer comes back, is no answer, and read runs it again.
+// What must not be repeated is the empty answer that follows.
 func TestAnEmptyAnswerAfterASpentPassIsNotReadAgain(t *testing.T) {
 	t.Parallel()
 
-	cutBackends(t, func(t *testing.T, f cutFleet) {
-		streams := f.fleet.streams(t, "inst-a")
-		if _, err := read(t, streams, "s1"); err != nil {
-			t.Fatalf("priming read: %v", err)
-		}
-		spend := &spendFirstRead{}
-		f.rdb.AddHook(spend)
+	for _, tc := range []struct {
+		name string
+		// fresh reads a stream nobody has read yet, so the pass starts with an XGROUP.
+		fresh bool
+		// spend is a new hook for each backend: a hook fires once.
+		spend func() spender
+	}{
+		{name: "before the read went out", fresh: true, spend: func() spender { return &spendBeforeRead{} }},
+		{name: "before the answer came back", spend: func() spender { return &spendFirstRead{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cutBackends(t, func(t *testing.T, f cutFleet) {
+				streams := f.fleet.streams(t, "inst-a")
+				if !tc.fresh {
+					if _, err := read(t, streams, "s1"); err != nil {
+						t.Fatalf("priming read: %v", err)
+					}
+				}
+				spend := tc.spend()
+				f.rdb.AddHook(spend)
 
-		delivered, seen, err := readCounting(t, cutWindow, streams, "s1")
-		if err != nil || len(delivered) != 0 {
-			t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
-		}
-		if !spend.spent.Load() || seen.ran < 2 {
-			t.Fatalf("the spent pass was not run again (spent=%v, passes=%d)", spend.spent.Load(), seen.ran)
-		}
-		if seen.answered != 1 {
-			t.Fatalf("an empty pass was answered %d times, want once", seen.answered)
-		}
-	})
+				delivered, seen, err := readCounting(t, cutWindow, streams, "s1")
+				if err != nil || len(delivered) != 0 {
+					t.Fatalf("handed out %v (err=%v) from a stream with nothing on it", ids(delivered), err)
+				}
+				if !spend.fired() || seen.ran < 2 {
+					t.Fatalf("the spent pass was not run again (spent=%v, passes=%d)", spend.fired(), seen.ran)
+				}
+				if seen.answered != 1 {
+					t.Fatalf("an empty pass was answered %d times, want once", seen.answered)
+				}
+			})
+		})
+	}
 }
 
-// spendFirstRead keeps the first XREADGROUP from coming back until its window is over, the
-// way a loaded machine delivers an answer after the deadline, and lets every later one
-// through.
+// spender spends one pass's window, and says whether it has.
+type spender interface {
+	redis.Hook
+	fired() bool
+}
+
+// spendBeforeRead holds the XGROUPs that open the first pass on a fresh stream until the
+// pass's window is over, and then lets them through on a context of their own, so every
+// group exists and the pass ends without its read ever going out.
+type spendBeforeRead struct {
+	spent atomic.Bool
+	pass  atomic.Pointer[passSent]
+}
+
+func (h *spendBeforeRead) fired() bool { return h.spent.Load() }
+
+func (*spendBeforeRead) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *spendBeforeRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		sent, inPass := ctx.Value(passKey{}).(*passSent)
+		if !inPass || cmd.Name() != "xgroup" {
+			return next(ctx, cmd)
+		}
+		if h.spent.CompareAndSwap(false, true) {
+			h.pass.Store(sent)
+			<-ctx.Done()
+		}
+		if h.pass.Load() == sent {
+			return next(context.WithoutCancel(ctx), cmd)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (*spendBeforeRead) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// spendFirstRead keeps the first XREADGROUP a pass sends from coming back until its window
+// is over, the way a loaded machine delivers an answer after the deadline, and lets every
+// later one through. Only a pass's: the transport sends commands of its own outside them.
 type spendFirstRead struct{ spent atomic.Bool }
+
+func (h *spendFirstRead) fired() bool { return h.spent.Load() }
 
 func (*spendFirstRead) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *spendFirstRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "xreadgroup" && h.spent.CompareAndSwap(false, true) {
+		if _, inPass := ctx.Value(passKey{}).(*passSent); inPass && cmd.Name() == "xreadgroup" && h.spent.CompareAndSwap(false, true) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
