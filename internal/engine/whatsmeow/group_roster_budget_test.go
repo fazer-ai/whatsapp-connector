@@ -25,9 +25,9 @@ func rosterOf(n int) *waTypes.GroupInfo {
 	return info
 }
 
-// recordingContacts is the session's contact store, with every read it is asked for
-// written down: the address, and the deadline the read was given. A stalled one answers
-// nothing until that deadline.
+// recordingContacts stands in for the session's contact store and writes down every read
+// it is asked for: the address, and the deadline the read was given. It knows nobody, and
+// answers at once, or, stalled, not until that deadline.
 type recordingContacts struct {
 	waStore.ContactStore
 	stalled bool
@@ -47,7 +47,15 @@ func (r *recordingContacts) GetContact(ctx context.Context, jid waTypes.JID) (wa
 		<-ctx.Done()
 		return waTypes.ContactInfo{}, ctx.Err()
 	}
-	return r.ContactStore.GetContact(ctx, jid)
+	return waTypes.ContactInfo{}, nil
+}
+
+// ownedRosterOf is rosterOf with an owner who is not one of the participants.
+func ownedRosterOf(n int) *waTypes.GroupInfo {
+	info := rosterOf(n)
+	info.OwnerJID = waTypes.NewJID("899999", waTypes.HiddenUserServer)
+	info.OwnerPN = waTypes.NewJID("5511988888888", waTypes.DefaultUserServer)
+	return info
 }
 
 func recordContacts(t *testing.T, session *Session, stalled bool) *recordingContacts {
@@ -57,34 +65,45 @@ func recordContacts(t *testing.T, session *Session, stalled bool) *recordingCont
 	return recording
 }
 
-// Every saved name of a roster is read against one deadline, whatever the size of the
-// group: a bound that started again for each participant would let a store that does not
-// answer hold the account for the bound times the roster (#441).
-func TestARosterReadsItsSavedNamesAgainstOneDeadline(t *testing.T) {
+// Every saved name of a group, the owner's and each participant's, is read against one
+// deadline whatever the size of the group: a bound that started again for each of them
+// would let a store that does not answer hold the account for the bound times the roster
+// (#441).
+func TestAGroupReadsItsSavedNamesAgainstOneDeadline(t *testing.T) {
 	t.Parallel()
 
 	session, _ := newTestSession(t, "5511999990001")
 	recording := recordContacts(t, session, false)
 
-	session.describeGroup(session.aliases.stamp(t.Context()), rosterOf(20))
-	if len(recording.deadlines) < 20 {
-		t.Fatalf("the roster asked the store %d times, want every participant asked", len(recording.deadlines))
+	const size = 20
+	session.describeGroup(session.aliases.stamp(t.Context()), ownedRosterOf(size))
+	asked := map[string]bool{}
+	for _, jid := range recording.asked {
+		asked[jid.User] = true
+	}
+	for i := range size {
+		if phone := fmt.Sprintf("55119%07d", i); !asked[phone] {
+			t.Errorf("participant %d (%s) was not asked for a saved name", i, phone)
+		}
+	}
+	if !asked["5511988888888"] {
+		t.Error("the owner was not asked for a saved name")
 	}
 	first := recording.deadlines[0]
 	if first.IsZero() {
-		t.Fatal("the roster read the store with no deadline")
+		t.Fatal("the group read the store with no deadline")
 	}
 	for i, deadline := range recording.deadlines {
 		if !deadline.Equal(first) {
-			t.Fatalf("read %d had the deadline %s, want the roster's one %s", i, deadline, first)
+			t.Fatalf("read %d had the deadline %s, want the group's one %s", i, deadline, first)
 		}
 	}
 }
 
-// A store that does not answer spends the roster's budget on the first participant, and
-// nobody after is asked: they come back with both of the addresses the group gave, and
-// without the saved names it could not read.
-func TestARosterStopsAskingOnceItsBudgetIsSpent(t *testing.T) {
+// A store that does not answer spends the group's budget on the owner, and no participant
+// is asked after: they come back with both of the addresses the group gave, and without the
+// saved names it could not read.
+func TestAGroupStopsAskingOnceItsBudgetIsSpent(t *testing.T) {
 	t.Parallel()
 
 	session, _ := newTestSession(t, "5511999990001")
@@ -92,11 +111,11 @@ func TestARosterStopsAskingOnceItsBudgetIsSpent(t *testing.T) {
 	recording := recordContacts(t, session, true)
 
 	const size = 50
-	described := session.describeGroup(session.aliases.stamp(t.Context()), rosterOf(size))
-	first := rosterOf(1).Participants[0]
+	info := ownedRosterOf(size)
+	described := session.describeGroup(session.aliases.stamp(t.Context()), info)
 	for _, jid := range recording.asked {
-		if jid.User != first.PhoneNumber.User && jid.User != first.LID.User {
-			t.Errorf("the store was asked about %s after the roster's budget was spent", jid)
+		if jid.User != info.OwnerPN.User && jid.User != info.OwnerJID.User {
+			t.Errorf("the store was asked about %s after the group's budget was spent", jid)
 		}
 	}
 	if len(described.Participants) != size {
