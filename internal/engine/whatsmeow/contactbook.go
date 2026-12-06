@@ -394,13 +394,14 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	learned := job.learned
 	s.contacts.mu.Lock()
 	kept := s.contacts.jobs[:1:1]
-	for _, change := range s.contacts.jobs[1:] {
+	for i := 1; i < len(s.contacts.jobs); i++ {
+		change := &s.contacts.jobs[i]
 		// Only this account's: a change of the next one is not in this book's store.
 		if !change.book && change.generation == job.generation && inBook(&change.update, shows) {
 			learned = max(learned, change.learned)
 			continue
 		}
-		kept = append(kept, change)
+		kept = append(kept, *change)
 	}
 	// Kept on the book as well, so a publish that fails and is tried again on the next
 	// connection goes out under the same date: the changes it absorbed are gone from the

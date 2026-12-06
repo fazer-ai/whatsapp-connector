@@ -342,13 +342,13 @@ func (s serialContacts) GetContact(ctx context.Context, user types.JID) (types.C
 	return s.ContactStore.GetContact(ctx, user)
 }
 
-func (s serialContacts) PutPushName(ctx context.Context, user types.JID, pushName string) (bool, string, error) {
+func (s serialContacts) PutPushName(ctx context.Context, user types.JID, pushName string) (changed bool, previous string, err error) {
 	s.cache.Lock()
 	defer s.cache.Unlock()
 	return s.ContactStore.PutPushName(ctx, user, pushName)
 }
 
-func (s serialContacts) PutBusinessName(ctx context.Context, user types.JID, businessName string) (bool, string, error) {
+func (s serialContacts) PutBusinessName(ctx context.Context, user types.JID, businessName string) (changed bool, previous string, err error) {
 	s.cache.Lock()
 	defer s.cache.Unlock()
 	return s.ContactStore.PutBusinessName(ctx, user, businessName)
