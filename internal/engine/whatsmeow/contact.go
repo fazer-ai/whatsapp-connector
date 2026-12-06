@@ -409,7 +409,9 @@ func personOf(address protocol.Address, subject string) (waTypes.JID, error) {
 // already in hand.
 func (s *Session) nameFromStore(ctx context.Context, named *protocol.Party) {
 	client := s.current()
-	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+	// The same guard as savedNameFromStore: an unpaired device's contact store is a
+	// fence around nothing until the pairing saves it.
+	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
 		return
 	}
 	for _, address := range []protocol.Address{

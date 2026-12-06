@@ -53,7 +53,10 @@ func savedNameOf(first, full string) string {
 // a store stalled at that moment would hold the account's executor for good.
 func (s *Session) savedNameFromStore(ctx context.Context, named *protocol.Party) {
 	client := s.current()
-	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+	// An unpaired device has no store behind its contacts until the pairing saves it, and
+	// the fence wraps that nothing in something that is not nil. A logout rebuilds the
+	// client under a party being named, so this is reachable, and the answer is no name.
+	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
 		return
 	}
 	ctx, done := context.WithTimeout(ctx, s.storeLimit)
@@ -227,7 +230,13 @@ func (s *Session) contactWorker() {
 			return
 		}
 		s.contacts.mu.Lock()
+		// Cleared, and the whole slice let go once it is empty: a burst that backed up
+		// behind a slow publish would otherwise stay reachable from an idle session.
+		s.contacts.jobs[0] = contactJob{}
 		s.contacts.jobs = s.contacts.jobs[1:]
+		if len(s.contacts.jobs) == 0 {
+			s.contacts.jobs = nil
+		}
 		s.contacts.mu.Unlock()
 	}
 }
@@ -266,7 +275,11 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	s.contacts.mu.Lock()
 	kept := s.contacts.jobs[:1:1]
 	for i, queued := range s.contacts.jobs[1:] {
-		if i+1 < behind && !queued.book && !unlistedClear(&queued.update, listed) {
+		// Only this account's: the account can change between the check at the top of
+		// this function and the count above, and a change of the next one is not in this
+		// book's store.
+		if i+1 < behind && !queued.book && queued.generation == job.generation &&
+			!unlistedClear(&queued.update, listed) {
 			continue
 		}
 		kept = append(kept, queued)

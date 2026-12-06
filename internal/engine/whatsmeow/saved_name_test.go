@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -376,6 +377,16 @@ func TestContactChangesReachTheStreamInTheOrderThePhoneMadeThem(t *testing.T) {
 	if saved, present := contacts[0]["saved_name"]; !present || saved != nil {
 		t.Errorf("the second change published %v, want the clear", contacts[0])
 	}
+
+	// Drained, the queue holds nothing: the burst does not stay reachable from an idle
+	// session.
+	quiet(t, session, "the queue published more than the two changes")
+	session.contacts.mu.Lock()
+	jobs, running := session.contacts.jobs, session.contacts.running
+	session.contacts.mu.Unlock()
+	if jobs != nil || running {
+		t.Errorf("the drained queue still holds %v (running %v)", jobs, running)
+	}
 }
 
 // A person this account knows by both addresses can be filed in the book under each, and
@@ -595,12 +606,63 @@ func TestABookFromThePreviousAccountDoesNotSwallowTheNextOnesChanges(t *testing.
 	book := next(t, session)
 	book.Settle(errors.New("the stream is down"))
 
-	// The account changes, and the next one's phone renames somebody.
+	// The account changes, and the next one's phone renames somebody. The connection is
+	// what tries again, whether or not the failed worker has stopped by then.
 	session.aliases.forget()
 	renameOnThePhone(t, session, "5511999990102", "Bia")
-	contacts := contactUpdates(t, session)
+	session.handle(&waEvents.Connected{})
+	emission := untilContacts(t, session)
+	emission.Settle(nil)
+	listed, _ := decode(t, emission.Payload)["contacts"].([]any)
+	contacts := make([]map[string]any, 0, len(listed))
+	for _, one := range listed {
+		contact, _ := one.(map[string]any)
+		contacts = append(contacts, contact)
+	}
 	party, _ := contacts[0]["party"].(map[string]any)
 	if len(contacts) != 1 || party["phone"] != "5511999990102" || contacts[0]["saved_name"] != "Bia" {
 		t.Errorf("the next account's change came out as %v", contacts)
+	}
+}
+
+// A party named while the session holds a device that has not paired yet gets no saved
+// name and does not bring the process down: whatsmeow installs the contact store only
+// when the pairing saves the device, and a logout puts such a device under a history
+// replay that is still naming people.
+func TestAPartyNamedOnAnUnpairedDeviceHasNoSavedName(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "")
+	named := session.party(t.Context(), waTypes.NewJID("5511999990101", waTypes.DefaultUserServer))
+	if named.Phone != "5511999990101" || named.SavedName != "" {
+		t.Errorf("the party is %+v, want the number and no saved name", named)
+	}
+}
+
+// The account can change between a book's own check and its count of the queue, and a
+// change of the next account that lands in that window is not in this book's store: the
+// compaction leaves it where it is. Built by hand, since the window is between two lines.
+func TestABookDoesNotCompactAwayAnotherAccountsChange(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	current := session.aliases.learning()
+	book := contactJob{generation: current, book: true}
+	theNext := contactJob{generation: current + 1, update: contactUpdate{
+		Party: protocol.Party{Phone: "5511999990102"}, SavedName: proto.String("Bia"),
+	}}
+	session.contacts.mu.Lock()
+	session.contacts.jobs = []contactJob{book, theNext}
+	session.contacts.mu.Unlock()
+
+	if !session.publishContactJob(&book) {
+		t.Fatal("an empty book was not published")
+	}
+	session.contacts.mu.Lock()
+	jobs := slices.Clone(session.contacts.jobs)
+	session.contacts.mu.Unlock()
+	if len(jobs) != 2 || jobs[1].generation != current+1 {
+		t.Errorf("the queue after the book is %+v, want the next account's change still in it", jobs)
 	}
 }
