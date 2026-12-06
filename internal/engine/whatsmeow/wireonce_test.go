@@ -149,7 +149,7 @@ func (w *wsWire) adopt(ctx context.Context, client *wm.Client) {
 	handshake := waSocket.NewNoiseHandshake()
 	handshake.Start(waSocket.NoiseStartPattern, waSocket.WAConnHeader)
 	//nolint:staticcheck // SA1019: the disconnect handler a real handshake installs is this one
-	noise, err := handshake.Finish(ctx, frames, func(context.Context, []byte) {}, client.DangerousInternals().OnDisconnect)
+	noise, err := handshake.Finish(frames, func(context.Context, []byte) {}, client.DangerousInternals().OnDisconnect)
 	if err != nil {
 		w.t.Fatalf("finish a handshake with the wsWire: %v", err)
 	}
@@ -189,9 +189,9 @@ func wiredSession(t *testing.T) (*Session, *wsWire) {
 	w.adopt(t.Context(), client)
 	// Registered after the wire and the session, so it runs before either closes. The socket
 	// goes from the server's side and the test waits for whatsmeow to let go of it, because
-	// every other way of taking it down has a `Stop` writing the socket's disconnect handler
-	// while the read pump's `Close` reads it, which is whatsmeow's race of #207 and nothing
-	// to do with this test.
+	// every other way of taking it down had a `Stop` writing the socket's disconnect handler
+	// while the read pump's `Close` read it, which was whatsmeow's race of #207 until the pin
+	// of #435 and nothing to do with this test.
 	t.Cleanup(func() { w.release(client) })
 	session.setConnected(true)
 	return session, w

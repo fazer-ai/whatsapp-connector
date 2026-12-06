@@ -57,15 +57,25 @@ var upstreamDefects = []upstreamDefect{
 	{
 		issue: "fazer-ai/whatsapp-connector#433",
 		file:  "appstate.go",
-		// A mutation that is not a SET dispatches nothing, so a contact the phone removes
-		// from its address book as a REMOVE never reaches contact.updated. PROTOCOL.md says
-		// so, and that sentence is what this entry keeps honest.
-		// The return with it: a pin that dispatched something inside the branch before
-		// returning would keep the condition and fix the limitation.
-		stillThere: []string{"if mutation.Operation != waServerSync.SyncdMutation_SET {\n\t\treturn\n\t}"},
-		enclosing:  "func (cli *Client) dispatchAppState(",
-		what: "an app-state REMOVE mutation being dropped before any event is built, which is " +
-			"why a contact deleted on the phone may never be published as contact.updated",
+		// A contact the phone removes from its address book arrives as a REMOVE, and since
+		// the pin of #435 whatsmeow dispatches it as a Contact with no action instead of
+		// dropping it. That is what lets PROTOCOL.md say a deleted contact goes out with
+		// saved_name null: contactChanged reads the name off the action, and no action is
+		// no name. Before that pin the REMOVE was dropped and the contract said so.
+		inOrder: []string{
+			"isContactRemove := mutation.Operation == waServerSync.SyncdMutation_REMOVE && mutation.Index[0] == appstate.IndexContact",
+			// The filter that used to drop every REMOVE has to let this one through: a pin
+			// that restored a SET-only return before the switch keeps the lines below and
+			// dispatches nothing.
+			"if mutation.Operation != waServerSync.SyncdMutation_SET && !isContactRemove {\n\t\treturn\n\t}",
+			"if isContactRemove {\n\t\t\tact = nil\n\t\t}",
+			"eventToDispatch = &events.Contact{JID: jid, Timestamp: ts, Action: act, FromFullSync: fullSync}",
+		},
+		enclosing: "func (cli *Client) dispatchAppState(",
+		what:      "a contact deleted on the phone being dispatched as a Contact with no action",
+		reliedOn:  true,
+		restingOn: "the deleted-contact sentence of contact.updated in contract/PROTOCOL.md, and " +
+			"contactChanged in internal/engine/whatsmeow/contactbook.go",
 	},
 	{
 		issue: "fazer-ai/whatsapp-connector#350",
@@ -231,22 +241,67 @@ var upstreamDefects = []upstreamDefect{
 		restingOn: "the `4 stages` in `sendCeiling`, internal/engine/whatsmeow/send.go",
 	},
 	{
-		issue: "fazer-ai/whatsapp-connector#207",
-		file:  "socket/noisesocket.go",
-		// NoiseSocket.Stop clears the callback with no lock at all, while FrameSocket.Close
-		// reads the same field holding fs.lock. Locking one side of a pair synchronises
-		// nothing, which is why the race detector names these two lines and not others.
-		stillThere: []string{"ns.fs.OnDisconnect = nil"},
-		absent:     []string{"Lock()"},
-		enclosing:  "func (ns *NoiseSocket) Stop(",
-		what:       "the unsynchronised write to fs.OnDisconnect",
+		issue: "fazer-ai/whatsapp-connector#49",
+		file:  "client.go",
+		// A node taken off a connection's queue after that connection closed is dropped
+		// rather than handled. This is what closed #49 at the pin of #435: a presence queued
+		// behind a slow handler used to be dispatched after the reconnection and published
+		// as the new connection's. The check is read before the handler runs, so what is
+		// asserted is the order, and the branch has to leave the loop: a pin that logs the
+		// cancellation and falls through keeps the other three fragments and dispatches.
+		inOrder: []string{
+			"case node := <-queue:",
+			"if connCtx.Err() != nil {",
+			"cli.Log.Debugf(\"Closing handler queue loop before node handling\")\n\t\t\t\treturn\n\t\t\t}",
+			"cli.nodeHandlers[node.Tag](evtCtx, node)",
+		},
+		enclosing: "func (cli *Client) handlerQueueLoop(",
+		what:      "a node from a closed connection being dropped before its handler runs",
+		reliedOn:  true,
+		restingOn: "the presence freshness in internal/engine/whatsmeow/presence.go, which cannot " +
+			"tell a node of the old connection from one of the new (#49)",
 	},
 	{
-		issue:      "fazer-ai/whatsapp-connector#207",
-		file:       "socket/framesocket.go",
-		stillThere: []string{"fs.lock.Lock()", "if fs.OnDisconnect != nil {"},
-		enclosing:  "func (fs *FrameSocket) Close(",
-		what:       "the read of fs.OnDisconnect under fs.lock",
+		issue: "fazer-ai/whatsapp-connector#49",
+		file:  "client.go",
+		// What #49 still has after the pin of #435. A remote drop clears cli.socket before
+		// the automatic reconnect runs, and the connect only waits for the previous handler
+		// queue inside `if cli.socket != nil`, so the new connection comes up while a
+		// handler the old one had already started may still be running. The queue's
+		// check drops what was waiting; it cannot stop what was in flight.
+		inOrder: []string{
+			"if cli.socket != nil {\n\t\tif !cli.socket.IsConnected() {\n\t\t\tcli.unlockedDisconnect()",
+			"cli.handlerQueueWait = closeWait",
+		},
+		absent:    []string{"<-cli.handlerQueueWait"},
+		enclosing: "func (cli *Client) unlockedConnect(",
+		what:      "a reconnect after a remote drop not waiting for the handler the old connection was running",
+	},
+	{
+		issue: "fazer-ai/whatsapp-connector#49",
+		file:  "client.go",
+		// The other half of the same window: the socket is cleared and the reconnect started
+		// from the disconnect callback, which is why the connect above finds nil.
+		inOrder: []string{
+			"cli.socket = nil",
+			"go cli.autoReconnect(ctx)",
+		},
+		enclosing: "func (cli *Client) onDisconnect(",
+		what:      "a remote drop clearing the socket before the automatic reconnect, so the reconnect skips the wait",
+	},
+	{
+		issue: "fazer-ai/whatsapp-connector#447",
+		file:  "download-to-file.go",
+		// An integrity failure ends the host walk where it happened, so a host serving a
+		// wrong copy is never followed by one serving the right copy, and the attachment is
+		// published as not recoverable. The walk used to go on to the next host for these
+		// two errors; when they leave the list, the bad-host-then-good-host test comes back.
+		stillThere: []string{
+			"errors.Is(err, ErrInvalidMediaEncSHA256) ||",
+			"errors.Is(err, ErrInvalidMediaHMAC) ||",
+		},
+		enclosing: "func (cli *Client) DownloadMediaWithPathToFile(",
+		what:      "an integrity failure on one media host ending the download instead of trying the next host",
 	},
 	{
 		issue: "fazer-ai/whatsapp-connector#74",
@@ -283,7 +338,7 @@ var upstreamDefects = []upstreamDefect{
 		// a dial holds the lock -- had stopped being true. Both halves are named because
 		// both are held: the handshake ends on its own at twenty seconds, and the dial
 		// ends on ours (dialceiling.go), so the hold is bounded now rather than absent.
-		inOrder:   []string{"fs.Connect(ctx)", "cli.doHandshake(ctx, fs,"},
+		inOrder:   []string{"fs.Connect(ctx)", "cli.doHandshake(fs,"},
 		enclosing: "func (cli *Client) unlockedConnect(",
 		what: "the dial and the handshake being the work that runs inside the body the " +
 			"write lock holds, which is what makes the hold last as long as they do",

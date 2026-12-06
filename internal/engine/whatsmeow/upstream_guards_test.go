@@ -25,6 +25,11 @@ import (
 // of this repository going false -- losing the lease disconnects the socket immediately -- and
 // without this fence nothing anywhere would turn red when it did.
 //
+// The pin of #435 made the field atomic, so the race itself is gone: `Close` swaps the
+// handler out, and a `Stop` that ran first leaves nothing to swap. The late callback is not:
+// `Close` still fires the handler on a goroutine of its own, which can run after
+// `Disconnect` has cleared `cli.socket`, and these two guards are still what keeps it inert.
+//
 // This is a fence on upstream SOURCE, not an exercise of the guards. It does not run the
 // callback and it proves nothing about behaviour; what it buys is that the reading behind
 // "the consequence is a suppressed debug line" cannot quietly stop being true across a pin

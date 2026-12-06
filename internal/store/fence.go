@@ -348,6 +348,13 @@ func (f fencedChatSettings) PutArchived(ctx context.Context, chat types.JID, arc
 	return witnessed(ctx, f.ChatSettingsStore.PutArchived(ctx, chat, archived))
 }
 
+func (f fencedChatSettings) PutWASARootSecretID(ctx context.Context, chat types.JID, id types.MessageID) error {
+	if err := f.fence.held(); err != nil {
+		return witnessed(ctx, err)
+	}
+	return witnessed(ctx, f.ChatSettingsStore.PutWASARootSecretID(ctx, chat, id))
+}
+
 type fencedMsgSecrets struct {
 	store.MsgSecretStore
 	fence *Fence
