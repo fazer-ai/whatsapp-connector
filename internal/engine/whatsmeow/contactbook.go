@@ -1,0 +1,422 @@
+package whatsmeow
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"go.mau.fi/whatsmeow/appstate"
+	waTypes "go.mau.fi/whatsmeow/types"
+	waEvents "go.mau.fi/whatsmeow/types/events"
+
+	"github.com/fazer-ai/whatsapp-connector/internal/engine"
+	"github.com/fazer-ai/whatsapp-connector/internal/protocol"
+)
+
+// addressBookBatch is how many contacts one `contact.updated` carries when the whole
+// address book arrives at once. A full sync of a business phone is thousands of contacts,
+// and a frame per contact is thousands of stream entries for one moment; a single frame
+// for all of them is one entry of unbounded size. A few hundred keeps a frame in the tens
+// of kilobytes.
+const addressBookBatch = 256
+
+// contactUpdate is one entry of `contact.updated`: who, and the name the paired phone's
+// address book has for them now. A nil name is a contact the book no longer has, and it
+// is published as an explicit null so a client drops the name it was showing.
+type contactUpdate struct {
+	Party     protocol.Party `json:"party"`
+	SavedName *string        `json:"saved_name"`
+}
+
+type contactUpdated struct {
+	Contacts []contactUpdate `json:"contacts"`
+}
+
+// savedNameOf is the name the phone shows for a contact: the full name, or the first name
+// when that is all the contact was saved with.
+func savedNameOf(first, full string) string {
+	if full != "" {
+		return full
+	}
+	return first
+}
+
+// savedNameFromStore fills in the name the address book has for a party, asking both of
+// its addresses. A store that will not answer leaves the party without it: the name is an
+// annotation, and nothing that names a party fails for want of one.
+//
+// Bounded here rather than by the caller, because some callers hand in a context with no
+// deadline at all: a group creation renders the group it made with the command's own, and
+// a store stalled at that moment would hold the account's executor for good.
+func (s *Session) savedNameFromStore(ctx context.Context, named *protocol.Party) {
+	client := s.current()
+	// An unpaired device has no store behind its contacts until the pairing saves it, and
+	// the fence wraps that nothing in something that is not nil. A logout rebuilds the
+	// client under a party being named, so this is reachable, and the answer is no name.
+	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
+		return
+	}
+	ctx, done := context.WithTimeout(ctx, s.storeLimit)
+	defer done()
+	for _, address := range []protocol.Address{
+		{Kind: protocol.AddressPhone, ID: named.Phone},
+		{Kind: protocol.AddressLID, ID: named.LID},
+	} {
+		if address.ID == "" {
+			continue
+		}
+		jid, err := jidOf(address)
+		if err != nil {
+			continue
+		}
+		// whatsmeow keeps every contact it has read in memory, a miss included, so this
+		// is a store round trip the first time a party is named and not after.
+		contact, err := client.Store.Contacts.GetContact(ctx, jid)
+		if err != nil {
+			s.log.Debug().Err(err).Str("kind", string(address.Kind)).
+				Msg("could not read the saved name for a party")
+			continue
+		}
+		if name := savedNameOf(contact.FirstName, contact.FullName); name != "" {
+			named.SavedName = name
+			return
+		}
+	}
+}
+
+// contactJob is one entry in the session's queue of `contact.updated`: either one change
+// the phone made, or the whole book, read from the store when its turn comes. Both carry
+// the account they belong to and when the session learned of them, which is what the
+// emission is dated with however late or however many times it goes out.
+type contactJob struct {
+	generation uint64
+	learned    int64
+	book       bool
+	update     contactUpdate
+}
+
+// contactQueue holds the contact changes not yet on the stream, in the order WhatsApp
+// reported them.
+//
+// One worker publishes them, off whatsmeow's dispatch and one at a time, waiting for each
+// to be settled before the next: two in flight at once could land in either order, and a
+// rename overtaken by the clear before it leaves the client showing the name the phone
+// just removed. A job that could not be published stays at the head of the queue for the
+// next connection to try again, because nothing at WhatsApp sends a contact change twice
+// and a full sync is announced once.
+//
+// The queue lives in memory, so it goes with the session: a new owner, or this one after a
+// restart, starts from nothing. What brings the book back there is the first connection of
+// every session, which queues the whole book from the store whatever the previous owner
+// managed to publish. A client takes the names again the way it took them the first time.
+type contactQueue struct {
+	mu      sync.Mutex
+	jobs    []contactJob
+	running bool
+	// again is a connection that came up while an attempt was still running, and is what
+	// that attempt retries on if it fails: otherwise the failure would wait for the
+	// connection after this one.
+	again bool
+	// opened is whether this session has queued the book of its first connection.
+	opened bool
+}
+
+// contactChanged queues one contact the phone saved, renamed or emptied (#433).
+//
+// whatsmeow suppresses these during a full sync, so one marked as coming from one is
+// left to the book the sync's completion publishes: published here as well, it would go
+// out twice.
+func (s *Session) contactChanged(event *waEvents.Contact) {
+	if event.FromFullSync {
+		return
+	}
+	jids := []waTypes.JID{event.JID}
+	if lid, err := waTypes.ParseJID(event.Action.GetLidJID()); err == nil && !lid.IsEmpty() {
+		jids = append(jids, lid)
+	}
+	looking, done := s.looking()
+	defer done()
+	// The addresses only: the action is the news, and the store is only as current as
+	// whatsmeow's write of it, so a name read from there could be the one this replaces.
+	named := s.addresses(looking, jids...)
+	if named.Phone == "" && named.LID == "" {
+		return
+	}
+	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
+	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named)})
+}
+
+// addressBookSynced queues the whole address book after a full sync of the patch that
+// carries it. whatsmeow writes the snapshot to the store without an event per contact, so
+// the store is the only place to read it from, and it is complete by the time the sync is
+// reported done.
+func (s *Session) addressBookSynced(event *waEvents.AppStateSyncComplete) {
+	if event.Name != appstate.WAPatchCriticalUnblockLow {
+		return
+	}
+	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true})
+}
+
+// contactsConnected is the queue's part in a connection coming up: the book on the first
+// one this session has, and another go at whatever the last attempt left behind.
+func (s *Session) contactsConnected() {
+	// A device that has not paired yet has no store behind it to read a book from, and
+	// whatsmeow installs one when the pairing saves it. The first connection that counts
+	// is the first one with an account.
+	client := s.current()
+	paired := client != nil && client.Store != nil && client.Store.ID != nil
+	s.contacts.mu.Lock()
+	if !s.contacts.opened && paired {
+		s.contacts.opened = true
+		s.contacts.jobs = append(s.contacts.jobs,
+			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true})
+	}
+	if s.contacts.running {
+		s.contacts.again = true
+	}
+	s.contacts.mu.Unlock()
+	s.publishQueuedContacts()
+}
+
+func (s *Session) queueContacts(job *contactJob) {
+	s.contacts.mu.Lock()
+	s.contacts.jobs = append(s.contacts.jobs, *job)
+	s.contacts.mu.Unlock()
+	s.publishQueuedContacts()
+}
+
+// publishQueuedContacts starts the worker unless it is already running. Called when a job
+// is queued and when a connection comes up, which is the retry for whatever the last
+// attempt left behind.
+func (s *Session) publishQueuedContacts() {
+	s.contacts.mu.Lock()
+	defer s.contacts.mu.Unlock()
+	if s.contacts.running || len(s.contacts.jobs) == 0 {
+		return
+	}
+	s.contacts.running = true
+	go s.contactWorker()
+}
+
+func (s *Session) contactWorker() {
+	for {
+		s.contacts.mu.Lock()
+		if len(s.contacts.jobs) == 0 {
+			s.contacts.running = false
+			s.contacts.mu.Unlock()
+			return
+		}
+		job := s.contacts.jobs[0]
+		s.contacts.mu.Unlock()
+
+		// A job from an account the session no longer has is not skipped here but at the
+		// write, by the claim: the account can change while the job waits in the inbox,
+		// which is after anything this loop could check.
+		if !s.publishContactJob(&job) {
+			// Left at the head, behind nothing, for the next connection. A book that got
+			// partway is sent whole again: the client takes a name twice the same way it
+			// takes it once.
+			s.contacts.mu.Lock()
+			if s.contacts.again {
+				s.contacts.again = false
+				s.contacts.mu.Unlock()
+				continue
+			}
+			s.contacts.running = false
+			s.contacts.mu.Unlock()
+			return
+		}
+		s.contacts.mu.Lock()
+		// Cleared, and the whole slice let go once it is empty: a burst that backed up
+		// behind a slow publish would otherwise stay reachable from an idle session.
+		s.contacts.jobs[0] = contactJob{}
+		s.contacts.jobs = s.contacts.jobs[1:]
+		if len(s.contacts.jobs) == 0 {
+			s.contacts.jobs = nil
+		}
+		s.contacts.mu.Unlock()
+	}
+}
+
+// publishContactJob publishes one job and reports whether all of it reached the stream.
+func (s *Session) publishContactJob(job *contactJob) bool {
+	claim := func() bool { return s.aliases.learning() == job.generation }
+	if job.generation != s.aliases.learning() {
+		// A job left over from an account the session no longer has, dropped before it
+		// does anything: a book would read the next account's store, and its compaction
+		// below would take that account's changes out of the queue for a publish the
+		// claim then refuses.
+		return true
+	}
+	if !job.book {
+		return s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: []contactUpdate{job.update}}, job.learned, claim)
+	}
+	// The changes queued behind the book before it is read are in the store it reads, so
+	// they go: published after it, each would put back a name the book has already moved
+	// past, and the client would see the contact roll back before it settles. The one kind
+	// the book cannot stand for is a name taken away from somebody it does not list, since
+	// it lists only who has a name, and that one stays.
+	s.contacts.mu.Lock()
+	behind := len(s.contacts.jobs)
+	s.contacts.mu.Unlock()
+	book, ok := s.readAddressBook()
+	if !ok {
+		return false
+	}
+	listed := make(map[string]bool, 2*len(book))
+	for i := range book {
+		for _, key := range partyKeys(&book[i].Party) {
+			listed[key] = true
+		}
+	}
+	s.contacts.mu.Lock()
+	kept := s.contacts.jobs[:1:1]
+	for i, queued := range s.contacts.jobs[1:] {
+		// Only this account's: the account can change between the check at the top of
+		// this function and the count above, and a change of the next one is not in this
+		// book's store.
+		if i+1 < behind && !queued.book && queued.generation == job.generation &&
+			!unlistedClear(&queued.update, listed) {
+			continue
+		}
+		kept = append(kept, queued)
+	}
+	s.contacts.jobs = kept
+	s.contacts.mu.Unlock()
+	for start := 0; start < len(book); start += addressBookBatch {
+		batch := book[start:min(start+addressBookBatch, len(book))]
+		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, job.learned, claim) {
+			return false
+		}
+	}
+	return true
+}
+
+// readAddressBook is every contact the store holds a saved name for, one entry per person.
+func (s *Session) readAddressBook() ([]contactUpdate, bool) {
+	client := s.current()
+	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.Contacts == nil {
+		// No account, so no book: the claim drops whatever would have been published.
+		return nil, true
+	}
+	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
+	all, err := client.Store.Contacts.GetAllContacts(reading)
+	done()
+	if err != nil {
+		s.log.Warn().Err(err).Msg("could not read the address book a full sync wrote")
+		return nil, false
+	}
+	// In a fixed order, so the batches are the same whichever way the map iterates, and
+	// numbers before LIDs, so a person filed under both is named by the row the phone
+	// shows -- the same order a resolve reads them in.
+	saved := make([]waTypes.JID, 0, len(all))
+	for jid, contact := range all {
+		// The table also holds everybody this account has only met, under their push
+		// name. Those are not in the address book.
+		if savedNameOf(contact.FirstName, contact.FullName) != "" {
+			saved = append(saved, jid)
+		}
+	}
+	slices.SortFunc(saved, func(a, b waTypes.JID) int {
+		if a.Server != b.Server {
+			return strings.Compare(b.Server, a.Server) // s.whatsapp.net before lid
+		}
+		return strings.Compare(a.User, b.User)
+	})
+
+	book := make([]contactUpdate, 0, len(saved))
+	seen := make(map[string]bool, len(saved))
+	for _, jid := range saved {
+		looking, done := s.looking()
+		named := s.addresses(looking, jid)
+		done()
+		if named.Phone == "" && named.LID == "" {
+			continue
+		}
+		// A person this account knows by both addresses can have a row under each.
+		keys := partyKeys(&named)
+		if slices.ContainsFunc(keys, func(key string) bool { return seen[key] }) {
+			continue
+		}
+		for _, key := range keys {
+			seen[key] = true
+		}
+		contact := all[jid]
+		named.SavedName = savedNameOf(contact.FirstName, contact.FullName)
+		book = append(book, updateOf(&named))
+	}
+	return book, true
+}
+
+// partyKeys are the addresses a party is known by, one key per namespace it carries.
+func partyKeys(named *protocol.Party) []string {
+	var keys []string
+	if named.Phone != "" {
+		keys = append(keys, "phone:"+named.Phone)
+	}
+	if named.LID != "" {
+		keys = append(keys, "lid:"+named.LID)
+	}
+	return keys
+}
+
+// unlistedClear is a change that took a name away from somebody a book does not list.
+func unlistedClear(update *contactUpdate, listed map[string]bool) bool {
+	if update.SavedName != nil {
+		return false
+	}
+	for _, key := range partyKeys(&update.Party) {
+		if listed[key] {
+			return false
+		}
+	}
+	return true
+}
+
+func updateOf(named *protocol.Party) contactUpdate {
+	update := contactUpdate{Party: *named}
+	if named.SavedName != "" {
+		name := named.SavedName
+		update.SavedName = &name
+	}
+	return update
+}
+
+// publishSettled queues an emission and waits for the publisher to say whether it reached
+// the stream. It runs off whatsmeow's dispatch, so it waits for room as long as it takes;
+// the session ending is its way out.
+func (s *Session) publishSettled(eventType protocol.EventType, payload any, learned int64, claim func() bool) bool {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		s.log.Error().Err(err).Str("type", string(eventType)).Msg("failed to render an event payload")
+		return false
+	}
+	settled := make(chan error, 1)
+	emission := engine.Emission{
+		Type: eventType, Payload: body, At: learned,
+		Settle: func(err error) { settled <- err },
+		Claim:  claim,
+	}
+	depth := len(s.inbox)
+	began := time.Now()
+	select {
+	case s.inbox <- pending{event: emission}:
+		s.queued(time.Since(began), depth)
+	case <-s.done:
+		return false
+	}
+	select {
+	case err := <-settled:
+		if err != nil {
+			s.log.Warn().Err(err).Str("type", string(eventType)).
+				Msg("keeping a contact change for the next connection, the publish failed")
+			return false
+		}
+		return true
+	case <-s.done:
+		return false
+	}
+}
