@@ -1,10 +1,12 @@
 package whatsmeow
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -664,5 +666,42 @@ func TestABookDoesNotCompactAwayAnotherAccountsChange(t *testing.T) {
 	session.contacts.mu.Unlock()
 	if len(jobs) != 2 || jobs[1].generation != current+1 {
 		t.Errorf("the queue after the book is %+v, want the next account's change still in it", jobs)
+	}
+}
+
+// slowBook holds the first book read open until released, so the worker is still in it
+// after the session has gone quiet on the event stream.
+type slowBook struct {
+	waStore.ContactStore
+	release <-chan struct{}
+	done    *atomic.Bool
+}
+
+func (b slowBook) GetAllContacts(ctx context.Context) (map[waTypes.JID]waTypes.ContactInfo, error) {
+	<-b.release
+	defer b.done.Store(true)
+	return b.ContactStore.GetAllContacts(ctx)
+}
+
+// drain is where a test hands the session back to itself before touching its fields, and
+// the book read on the first connection runs off the dispatch. A drain that returned with
+// that read still going let the test rewrite the store under it (#448).
+func TestDrainWaitsForTheFirstBookRead(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	client := session.current()
+	release := make(chan struct{})
+	var done atomic.Bool
+	client.Store.Contacts = slowBook{ContactStore: client.Store.Contacts, release: release, done: &done}
+
+	// The read is held until drain has gone quiet on the stream with the worker still in
+	// it, which is when a drain that only watched the stream returned. No clock decides it.
+	session.handle(&waEvents.Connected{})
+	var once sync.Once
+	drainSeeingTheWorker(t, session, func() { once.Do(func() { close(release) }) })
+
+	if !done.Load() {
+		t.Fatal("drain returned while the first book read was still running")
 	}
 }
