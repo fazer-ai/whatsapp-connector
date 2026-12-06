@@ -35,6 +35,7 @@ func TestTheSchemaRefusesTheMediaFieldsTheConnectorRefuses(t *testing.T) {
 		"an empty caption":            {"caption": ""},
 		"a size":                      {"width": 640, "height": 480},
 		"a waveform":                  {"waveform": waveform},
+		"an empty waveform":           {"waveform": []int{}},
 		"a voice note":                {"voice_note": true},
 		"a voice note with a caption": {"voice_note": true, "caption": "olha"},
 		"a video note":                {"video_note": true},
