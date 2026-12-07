@@ -412,7 +412,7 @@ func (c *Container) device(ctx context.Context, sid string, fence *Fence) (*stor
 		if err := fence.held(); err != nil {
 			return nil, err
 		}
-		if err := c.unbind(ctx, sid); err != nil {
+		if err := c.unbind(ctx, sid, false); err != nil {
 			return nil, err
 		}
 		return Fenced(c.devices.NewDevice(), fence), nil
@@ -498,6 +498,18 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		ON CONFLICT (sid) DO UPDATE SET
 			jid = excluded.jid, account = excluded.account, bound_at = excluded.bound_at`),
 		sid, jid.String(), jid.User, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("store: bind %s: %w", sid, err)
+	}
+	// And the people another account's client was shown with a name: this account's book
+	// does not have them, and would clear names it never gave. On the account and not the
+	// device, unlike the rows above, and whether or not a mapping is there to compare: the
+	// same account paired again, after a repair that deleted the mapping, still has the
+	// client that was shown them. After the mapping is rewritten, so a write to the record
+	// that read the previous account (and holds its row, see putNamed) has either landed
+	// before this delete or reads the new account and is refused.
+	if _, err := tx.ExecContext(ctx, c.rebind(`
+		DELETE FROM wac_named_contact WHERE sid = ? AND account <> ?`),
+		sid, jid.User); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -605,7 +617,11 @@ func (c *Container) forget(ctx context.Context, sid string, alsoDesired bool) er
 	// own schema up without them, so a store with them off does not boot at all -- and
 	// it would leave the case a delete cannot cover, which is a write already on its way
 	// when the mapping goes.
-	return c.unbind(ctx, sid)
+	// And, for a session that ends, the record of what the client was shown, which a repair
+	// keeps for the same account to find again (see wac_named_contact): a session that ends
+	// has no client left to clear a name for. With the mapping, so a write racing it either
+	// landed already or finds no pairing and is refused.
+	return c.unbind(ctx, sid, alsoDesired)
 }
 
 // JID reports which device a session is bound to, and whether it is bound at all.
@@ -632,8 +648,24 @@ func (c *Container) lookup(ctx context.Context, sid string) (types.JID, bool, er
 	return jid, true, nil
 }
 
-func (c *Container) unbind(ctx context.Context, sid string) error {
-	if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_session_device WHERE sid = ?`), sid); err != nil {
+// unbind drops the session's mapping and, with forgetNamed, the record of what its client
+// was shown, in one transaction: a forget that stops between the two would leave the record
+// for a later pairing of the same account to take as a repair's.
+func (c *Container) unbind(ctx context.Context, sid string, forgetNamed bool) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.rebind(`DELETE FROM wac_session_device WHERE sid = ?`), sid); err != nil {
+		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
+	}
+	if forgetNamed {
+		if _, err := tx.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
+			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
 	}
 	return nil
@@ -825,6 +857,29 @@ func (c *Container) migrate(ctx context.Context) error {
 			PRIMARY KEY (sid, kind),
 			FOREIGN KEY (sid) REFERENCES wac_session_device (sid) ON DELETE CASCADE
 		)`,
+		// One row per person a session's client was shown with a saved name and has not since
+		// been told is gone (#440). A full sync rewrites the contact table, and a contact
+		// emptied on the phone while no session was there comes back as a row with no name,
+		// which says nothing: the table holds a row like that for everybody the account has
+		// only met. This is what tells the two apart, so a book can publish `null` for the
+		// first.
+		//
+		// The account is part of the key and there is no foreign key to the mapping, unlike
+		// the own names above. A credential repair deletes the mapping and binds the same
+		// account again, and the client that was shown these names is still there: a
+		// cascade would forget them for a name emptied in between. What drops them is the
+		// two endings that do mean another client: a forget that ends the session, and a
+		// bind of another account. A row written for an account after it stopped being the
+		// paired one is refused by the write itself.
+		`CREATE TABLE IF NOT EXISTS wac_named_contact (
+			sid      TEXT   NOT NULL,
+			account  TEXT   NOT NULL,
+			phone    TEXT   NOT NULL,
+			lid      TEXT   NOT NULL,
+			named_at BIGINT NOT NULL,
+			PRIMARY KEY (sid, account, phone, lid)
+		)`,
+		`CREATE INDEX IF NOT EXISTS wac_named_contact_lid ON wac_named_contact (sid, account, lid)`,
 		// One row per attempt at making a group: the intent, written before WhatsApp is
 		// asked, and the group it turned into, written after. The split is what covers the
 		// one effect this connector serves that a second run duplicates instead of

@@ -55,6 +55,19 @@ type upstreamDefect struct {
 
 var upstreamDefects = []upstreamDefect{
 	{
+		issue: "fazer-ai/whatsapp-connector#462",
+		file:  "store/sqlstore/store.go",
+		// The phone's snapshot of the address book is written by upserting every contact it
+		// carries and deleting none, so a contact the snapshot leaves out keeps the name the
+		// device had. PROTOCOL.md says so of a contact deleted while the device was away long
+		// enough for a snapshot, and a pin that starts clearing omitted contacts makes that
+		// sentence false.
+		stillThere: []string{"query, vars := putContactNamesMassInsertBuilder.Build([1]any{s.JID}, slice)"},
+		absent:     []string{"DELETE FROM whatsmeow_contacts"},
+		enclosing:  "func (s *SQLStore) PutAllContactNames(",
+		what:       "a snapshot of the address book leaving the contacts it omits with their old names",
+	},
+	{
 		issue: "fazer-ai/whatsapp-connector#433",
 		file:  "appstate.go",
 		// A contact the phone removes from its address book arrives as a REMOVE, and since
