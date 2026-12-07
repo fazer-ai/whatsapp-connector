@@ -4331,18 +4331,34 @@ func (s *Session) handOn(emission *engine.Emission) bool {
 // A chat whose marker has not been resolved yet needs no second one -- the one already
 // in the queue reads whatever is newest when it gets there -- so a burst of typing costs
 // one slot rather than one per event.
-func (s *Session) post(key string, eventType protocol.EventType, payload any, life time.Duration) {
+// arrival is when a presence reached this session, and on which connection. Read before
+// anything that can wait on the store, which naming the people in it can (#443): read
+// after, a lookup that took the whole store budget would date the state late, give it
+// that much longer to live, and attribute it to whatever socket was up by then.
+type arrival struct {
+	at          int64
+	since       time.Duration
+	transitions int64
+	up          bool
+}
+
+func (s *Session) presenceArrived() arrival {
+	transitions, up := s.connection()
+	return arrival{at: s.learned(), since: s.since(), transitions: transitions, up: up}
+}
+
+func (s *Session) post(arrived arrival, key string, eventType protocol.EventType, payload any, life time.Duration) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		s.log.Error().Err(err).Str("type", string(eventType)).Msg("failed to render an event payload")
 		return
 	}
-	// The connection as it is now, and not as it will be when this reaches the publisher:
-	// what the rest of this has to know is which socket reported the state, and a drop
-	// while the marker waits its turn is exactly the case where that socket is gone. Read
-	// at hand-over instead, the drop would be counted as having happened before the state
-	// rather than after it, and both the publish and the retry would go out behind the
-	// close.
+	// The connection as it was when the state arrived, and not as it will be when this
+	// reaches the publisher: what the rest of this has to know is which socket reported the
+	// state, and a drop while the marker waits its turn is exactly the case where that
+	// socket is gone. Read at hand-over instead, the drop would be counted as having
+	// happened before the state rather than after it, and both the publish and the retry
+	// would go out behind the close.
 	//
 	// A node from a socket that is already down is refused outright. whatsmeow runs the
 	// node handlers and the connection ones on separate goroutines, so a presence from
@@ -4350,20 +4366,37 @@ func (s *Session) post(key string, eventType protocol.EventType, payload any, li
 	// ordering the posting end could arrange would help, because what it describes has
 	// been over since before it got here. A message in that position is still a message;
 	// a presence is a claim about right now.
-	generation, up := s.connection()
+	generation, up := arrived.transitions, arrived.up
 	if !up {
 		s.log.Debug().Str("type", string(eventType)).
 			Msg("dropping presence reported by a connection that is already down")
 		return
 	}
-	emission := engine.Emission{Type: eventType, Payload: body, At: s.learned()}
+	emission := engine.Emission{Type: eventType, Payload: body, At: arrived.at}
 	if life > 0 {
-		perishes := s.since() + life
+		perishes := arrived.since + life
 		emission.Expires = func() time.Duration { return perishes - s.since() }
+		// A moment whose life ran out while it was being named is over before it is
+		// posted. On the board it would take the place of a stop still waiting for this
+		// chat, and then be dropped as stale, leaving the client with neither.
+		if emission.Expires() <= 0 {
+			s.log.Debug().Str("type", string(eventType)).
+				Msg("dropping presence whose life ran out while it was named")
+			return
+		}
 	}
 
 	s.boardMu.Lock()
 	defer s.boardMu.Unlock()
+	// A socket that went away while the state was being named is not the one the board
+	// speaks for any more, and the one that replaced it may have posted for the same key in
+	// the meantime: taking that place would drop both, since the newer marker no longer
+	// matches and the older one is from a socket that is gone.
+	if s.transitions.Load() != generation {
+		s.log.Debug().Str("type", string(eventType)).
+			Msg("dropping presence reported by a connection that went away while it was named")
+		return
+	}
 	s.boardSeq++
 	entry := posted{emission: emission, seq: s.boardSeq, transitions: generation}
 	if life == 0 {

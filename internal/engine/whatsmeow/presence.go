@@ -37,6 +37,7 @@ import (
 // because they describe a moment; the `paused` does not, and neither does an
 // availability, because both stay true until something says otherwise.
 func (s *Session) chatPresence(event *waEvents.ChatPresence) bool {
+	arrived := s.presenceArrived()
 	looking, done := s.looking()
 	defer done()
 
@@ -109,7 +110,7 @@ func (s *Session) chatPresence(event *waEvents.ChatPresence) bool {
 		who, _ := s.address(looking, event.Sender, event.SenderAlt)
 		key = string(protocol.EventChatPresence) + ":" + keyOf(chat) + ":" + keyOf(who)
 	}
-	s.post(key, protocol.EventChatPresence, published, life)
+	s.post(arrived, key, protocol.EventChatPresence, published, life)
 	return true
 }
 
@@ -117,6 +118,7 @@ func (s *Session) chatPresence(event *waEvents.ChatPresence) bool {
 // session subscribed to. Published on the same terms as the typing above, and for the
 // same reason.
 func (s *Session) presence(event *waEvents.Presence) bool {
+	arrived := s.presenceArrived()
 	looking, done := s.looking()
 	defer done()
 
@@ -145,7 +147,7 @@ func (s *Session) presence(event *waEvents.Presence) bool {
 	// client asks about them the same way. There is no second address on the event to
 	// canonicalise against the way the typing above has one.
 	from, _ := s.address(looking, event.From)
-	s.post(string(protocol.EventPresenceUpdate)+":"+keyOf(from),
+	s.post(arrived, string(protocol.EventPresenceUpdate)+":"+keyOf(from),
 		protocol.EventPresenceUpdate, published, 0)
 	return true
 }
