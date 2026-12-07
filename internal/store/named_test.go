@@ -122,8 +122,8 @@ func TestTheRecordRefusesAnotherAccount(t *testing.T) {
 	}
 }
 
-// Pairing another account drops the record. The same account back on a new device keeps
-// it, and so does a repair that deletes the pairing before binding the same account again:
+// Pairing another account leaves the record under its account, for the account paired
+// again later. The same account back on a new device keeps it, and so does a repair that deletes the pairing before binding the same account again:
 // the client that was shown the names is the same one. A forget that ends the session
 // drops it.
 func TestTheRecordFollowsTheAccount(t *testing.T) {
@@ -150,12 +150,17 @@ func TestTheRecordFollowsTheAccount(t *testing.T) {
 	}
 
 	pair(t, container, "sid-1", "5511999990009")
-	if got := namedOf(t, scoped, namedAccount); len(got) != 0 {
-		t.Fatalf("another account's pairing left %v", got)
+	if got := namedOf(t, scoped, "5511999990009"); len(got) != 0 {
+		t.Fatalf("another account's pairing has %v on its record, want nothing", got)
+	}
+	if got := namedOf(t, scoped, namedAccount); len(got) != 1 {
+		t.Fatalf("another account's pairing left %v of the last one's record, want the person it had", got)
 	}
 
 	pair(t, container, "sid-1", namedAccount)
-	put(t, scoped, nil, []store.NamedContact{{Phone: "5511999990101"}})
+	if got := namedOf(t, scoped, namedAccount); len(got) != 1 {
+		t.Fatalf("the account paired again has %v on its record, want the person it had", got)
+	}
 	if err := scoped.ForgetCredentialsAndDesired(ctx); err != nil {
 		t.Fatalf("ForgetCredentialsAndDesired: %v", err)
 	}
