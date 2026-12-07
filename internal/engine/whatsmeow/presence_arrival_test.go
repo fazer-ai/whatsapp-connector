@@ -105,17 +105,21 @@ func TestATypingIndicatorIsDatedWhenItArrived(t *testing.T) {
 	}
 }
 
-// One whose lookup outlasted its whole life is stale by the time it is posted, and is not
-// published as if it were new.
-func TestATypingIndicatorThatWentStaleDuringTheLookupIsStale(t *testing.T) {
+// One whose lookup outlasted its whole life is over before it is posted: it does not
+// reach the board, and a stop still waiting there for the same chat keeps its place, so
+// the client is still told the typing ended.
+func TestATypingIndicatorThatWentStaleDuringTheLookupLeavesTheStop(t *testing.T) {
 	t.Parallel()
 
-	session, _ := onATestClock(t, presenceLife+time.Second)
+	session, _ := onATestClock(t, 0)
+	session.chatPresence(&waEvents.ChatPresence{MessageSource: anaTyping, State: waTypes.ChatPresencePaused})
+	slow := session.current().Store.Contacts.(*slowContacts)
+	slow.step = presenceLife + time.Second
 	session.chatPresence(&waEvents.ChatPresence{MessageSource: anaTyping, State: waTypes.ChatPresenceComposing})
 
-	typing := onlyOnBoard(t, session)
-	if typing.Expires == nil || typing.Expires() > 0 {
-		t.Error("a typing indicator whose life ran out during the lookup is still worth publishing")
+	waiting := onlyOnBoard(t, session)
+	if state := stateOf(t, &waiting); state != string(protocol.TypingPaused) {
+		t.Errorf("the board holds %q, want the stop that was waiting", state)
 	}
 }
 

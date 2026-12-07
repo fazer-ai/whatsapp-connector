@@ -4376,6 +4376,14 @@ func (s *Session) post(arrived arrival, key string, eventType protocol.EventType
 	if life > 0 {
 		perishes := arrived.since + life
 		emission.Expires = func() time.Duration { return perishes - s.since() }
+		// A moment whose life ran out while it was being named is over before it is
+		// posted. On the board it would take the place of a stop still waiting for this
+		// chat, and then be dropped as stale, leaving the client with neither.
+		if emission.Expires() <= 0 {
+			s.log.Debug().Str("type", string(eventType)).
+				Msg("dropping presence whose life ran out while it was named")
+			return
+		}
 	}
 
 	s.boardMu.Lock()
