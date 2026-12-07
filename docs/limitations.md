@@ -63,3 +63,23 @@ A voice note goes out as one only when it is opus in an Ogg container. Anything 
 ## A media download that keeps failing for an unknown reason
 
 A media message whose file fails to download with an error the connector does not recognise as permanent is not acknowledged, so WhatsApp delivers it again and the download is retried then. The failures known to be final (the file expired, the file is off the CDN, the bytes do not match the message, the message names no file) publish the message with the file marked unavailable instead. An unrecognised error that repeats on every delivery keeps the message unacknowledged for as long as it repeats, and WhatsApp drops the socket over an unacknowledged message about fifty minutes after delivering it, which redelivers it and starts the cycle again. Making such a failure final needs a count of attempts per message that survives a reconnect, which the connector does not keep, and no such case has been seen. Messages this build cannot address at all (a chat or sender on a server the contract does not name, a stanza with no id) are acknowledged and dropped with a warning instead, since no redelivery changes that answer (#403).
+
+## Saved names a client sees cleared too early, or not at all
+
+A client learns that a contact lost its saved name from a `contact.updated` with `saved_name: null`, sent when the phone's address book no longer has the person. To know whom it ever named, the connector keeps a record per account of who went out with a saved name, and a book read from the device is compared against that record. The cases below are races in that comparison that the connector does not close. Each needs an unusual sequence (a failed publish, a number changing hands, the same account paired twice), and each fix attempted so far exposed another case of the same kind, so they are written down here instead. The design of each fix is in #470 and #468.
+
+Names the phone still has can be cleared:
+
+- **A number that changes hands.** The record is kept by the account's number, and pairing another account on the session keeps it. When the new holder of a number pairs, directly or after another account in between, the previous holder's record comes back, and the first book clears every name the previous holder gave that the new holder does not have. Telling them apart needs an identity of the account that survives a new pairing, such as its LID, checked before the record is reused.
+- **The same account paired on another session while a book waits.** A book trusts what the device held when it was queued. If the same account pairs on another session in the meantime, the old session's device is removed from the store while that session is still running, and its book reads an empty contact table and clears everybody on the record.
+- **The first connection of a new device.** whatsmeow writes the app state version before the contacts of the snapshot, and the book of the first connection decides from that version whether the snapshot is in. A `Connected` that lands between the two writes would read an empty table as the phone's book. Whether whatsmeow's event order lets that happen has not been measured (#468, pin `v0.0.0-20261202155347-f9f3b1a41006`).
+
+A clear can miss the client:
+
+- **The record keeps both addresses of a person** (phone and LID) once it knows them, even when the publish that carried both failed and the client got the person by phone alone. A later clear goes by LID, and a client that only knows the phone does not match it to the contact, so the name stays.
+- **A queued clear by phone is dropped behind a book** that clears the same row by LID. When the number has a new holder, the clear by phone was the only one that reached that holder, so their name stays.
+
+Two cost the client a repeated or outdated update, and lose nothing:
+
+- A rename queued while a book reads the app state version goes out first, and the book, which reads the table after it, publishes the same new name again, dated earlier than the rename. The name the client ends with is right, and only the dates are out of order.
+- After every batch, a book removes once more, in one transaction under one deadline, the record rows each batch already removed. On a very large book that can run out of time after everything was published, and the book goes back on the queue and is published again.
