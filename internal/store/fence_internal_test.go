@@ -388,3 +388,63 @@ func TestAContactCallWaitingForTheStoreHonoursItsDeadline(t *testing.T) {
 		t.Fatalf("a lookup past its deadline answered %v, want the context's error", err)
 	}
 }
+
+// A write that gives up waiting for the contact store did not land, and the caller
+// watching its writes hears so (#457): a history dump whose push names timed out behind a
+// bulk write is kept for another try instead of confirmed. Every write the decorator holds
+// a turn for is listed, and a read is not a write: a lookup that gives up says nothing
+// about what was filed.
+func TestAContactWriteThatGivesUpWaitingIsWitnessed(t *testing.T) {
+	t.Parallel()
+
+	writes := map[string]func(contacts serialContacts, ctx context.Context) error{
+		"PutPushName": func(c serialContacts, ctx context.Context) error {
+			_, _, err := c.PutPushName(ctx, types.EmptyJID, "Ana")
+			return err
+		},
+		"PutBusinessName": func(c serialContacts, ctx context.Context) error {
+			_, _, err := c.PutBusinessName(ctx, types.EmptyJID, "Ana")
+			return err
+		},
+		"PutContactName": func(c serialContacts, ctx context.Context) error {
+			return c.PutContactName(ctx, types.EmptyJID, "Ana", "Ana")
+		},
+		"PutAllContactNames": func(c serialContacts, ctx context.Context) error {
+			return c.PutAllContactNames(ctx, nil)
+		},
+		"PutManyRedactedPhones": func(c serialContacts, ctx context.Context) error {
+			return c.PutManyRedactedPhones(ctx, nil)
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			contacts := serialContacts{cache: make(chan struct{}, 1)}
+			contacts.cache <- struct{}{} // a bulk write holds the store
+			watched, witness := WatchWrites(t.Context())
+			ctx, cancel := context.WithCancel(watched)
+			cancel()
+			if err := write(contacts, ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("the write answered %v, want the context's error", err)
+			}
+			if !errors.Is(witness.Err(), context.Canceled) {
+				t.Fatalf("the watcher saw %v, want the write that gave up", witness.Err())
+			}
+		})
+	}
+
+	t.Run("GetContact", func(t *testing.T) {
+		t.Parallel()
+		contacts := serialContacts{cache: make(chan struct{}, 1)}
+		contacts.cache <- struct{}{}
+		watched, witness := WatchWrites(t.Context())
+		ctx, cancel := context.WithCancel(watched)
+		cancel()
+		if _, err := contacts.GetContact(ctx, types.EmptyJID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the lookup answered %v, want the context's error", err)
+		}
+		if witness.Err() != nil {
+			t.Fatalf("a lookup that gave up was counted as a failed write: %v", witness.Err())
+		}
+	})
+}
