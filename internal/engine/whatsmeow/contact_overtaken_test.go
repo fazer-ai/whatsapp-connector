@@ -73,7 +73,7 @@ func TestAChangeOfAPersonWithALaterChangeQueuedIsNotPublished(t *testing.T) {
 	if got := lidAndName(t, session); got != "<nil>/Ana C" {
 		t.Fatalf("published %s first, want only the later change", got)
 	}
-	quiet(t, session, "the change a later one moved past was published")
+	nothingElseQueued(t, session)
 }
 
 // A later change of somebody else does not stand for this one. The number changed hands,
@@ -109,7 +109,43 @@ func TestAChangeTheLastBookMovedPastIsNotPublished(t *testing.T) {
 	release()
 
 	contactUpdates(t, session) // the book, with Ana C
-	quiet(t, session, "a change the book had moved past was published after it")
+	nothingElseQueued(t, session)
+}
+
+// nothingElseQueued queues a rename of somebody else and requires it to be the next thing
+// published: whatever was queued before it has been dealt with, and nothing of it went out.
+func nothingElseQueued(t *testing.T, session *Session) {
+	t.Helper()
+	renameOnThePhone(t, session, "5511999990104", "Marco")
+	contacts := contactUpdates(t, session)
+	party, _ := contacts[0]["party"].(map[string]any)
+	if len(contacts) != 1 || party["phone"] != "5511999990104" {
+		t.Fatalf("published %v before the barrier, want nothing of what was queued", contacts)
+	}
+}
+
+// A book read after a patch wrote a number's next holder into its row, before the new
+// holder was reported, shows that name under the previous holder. Once the number is
+// known to be the next holder's, that entry does not stand for the previous holder's
+// change: it is the only word about them.
+func TestABookOfARowThatChangedHandsDoesNotDropThePreviousHoldersChange(t *testing.T) {
+	t.Parallel()
+
+	session, release := heldBehindCarla(t)
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana"), LidJID: proto.String("902001@lid")}})
+	saveContact(t, session, phone.User, "", "Bia") // the next holder, written and not reported
+	release()
+	book := next(t, session) // the number as 902001/Bia, held on the stream
+	looking, done := session.looking()
+	session.aliases.observe(looking, phone, waTypes.NewJID("902002", waTypes.HiddenUserServer)) // the new holder is reported
+	done()
+	book.Settle(nil)
+
+	if got := lidAndName(t, session); got != "902001/Ana" {
+		t.Fatalf("published %s, want the previous holder's change", got)
+	}
 }
 
 // A book that showed the person under another name than their row holds now says nothing

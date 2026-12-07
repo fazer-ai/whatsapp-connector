@@ -882,14 +882,22 @@ func (s *Session) overtaken(job *contactJob) bool {
 	if savedNameOf(row.FirstName, row.FullName) == said {
 		return false
 	}
-	return s.movedPast(job, savedNameOf(row.FirstName, row.FullName))
+	looking, finished := s.looking()
+	now := s.addresses(looking, job.under)
+	finished()
+	return s.movedPast(job, savedNameOf(row.FirstName, row.FullName), samePerson(&job.update.Party, &now))
 }
 
 // movedPast is a change the queue or the last book shows the same person past: a change of
 // theirs behind it, or a book entry for them with the name their row holds now. A change
 // behind it from another account needs no check: this one is then of an account the
 // session no longer has, and the claim refuses it either way.
-func (s *Session) movedPast(job *contactJob, current string) bool {
+//
+// The book counts only while the row is still theirs (rowIsTheirs). A book read after a
+// patch wrote a number's new holder into its row, and before the new LID was reported,
+// shows that name under the previous holder: once the number is known to be somebody
+// else's, the entry is about the row, not about this person.
+func (s *Session) movedPast(job *contactJob, current string, rowIsTheirs bool) bool {
 	s.contacts.mu.Lock()
 	defer s.contacts.mu.Unlock()
 	party := &job.update.Party
@@ -899,7 +907,7 @@ func (s *Session) movedPast(job *contactJob, current string) bool {
 			return true
 		}
 	}
-	if s.contacts.shownGeneration != job.generation {
+	if !rowIsTheirs || s.contacts.shownGeneration != job.generation {
 		return false
 	}
 	for _, key := range partyKeys(party) {
