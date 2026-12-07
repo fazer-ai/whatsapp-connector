@@ -82,7 +82,7 @@ A clear can miss the client:
 
 A name can stay older than the phone's:
 
-- **A crash between two reports of one contact patch.** whatsmeow writes every change of an incremental patch before it reports the first, and does not say when the patch ends. When a patch renames a person to A under their LID and then to B under their number, the report of A copies A to the number's row, and it is the report of B that puts B back. If the process stops between the two reports, or writing B back fails, both rows keep A, and the next book publishes A until the person's next change corrects both. The window is milliseconds between two reports of one batch. Closing it needs a record of when each row last changed (#466).
+- **A crash between two reports of one contact patch.** whatsmeow writes every change of an incremental patch before it reports the first, and does not say when the patch ends. When a patch renames a person to A under their LID and then to B under their number, the report of A copies A to the number's row, and it is the report of B that puts B back. If the process stops between the two reports, or writing B back fails, both rows keep A, and the next book publishes A until the person's next change corrects both. The window runs from the copy of A until B is written back, which is usually short but can last seconds on a slow store, since each of those writes may wait out its deadline. Closing it needs a record of when each row last changed (#466).
 
 Two cost the client a repeated or outdated update, and lose nothing:
 
