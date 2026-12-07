@@ -412,7 +412,7 @@ func (c *Container) device(ctx context.Context, sid string, fence *Fence) (*stor
 		if err := fence.held(); err != nil {
 			return nil, err
 		}
-		if err := c.unbind(ctx, sid); err != nil {
+		if err := c.unbind(ctx, sid, false); err != nil {
 			return nil, err
 		}
 		return Fenced(c.devices.NewDevice(), fence), nil
@@ -617,19 +617,11 @@ func (c *Container) forget(ctx context.Context, sid string, alsoDesired bool) er
 	// own schema up without them, so a store with them off does not boot at all -- and
 	// it would leave the case a delete cannot cover, which is a write already on its way
 	// when the mapping goes.
-	if err := c.unbind(ctx, sid); err != nil {
-		return err
-	}
-	// And the record of what the client was shown, which a repair keeps for the same
-	// account to find again (see wac_named_contact). A session that ends has no client left
-	// to clear a name for. After the unbind, so a write racing it either landed already or
-	// finds no pairing and is refused.
-	if alsoDesired {
-		if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
-			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
-		}
-	}
-	return nil
+	// And, for a session that ends, the record of what the client was shown, which a repair
+	// keeps for the same account to find again (see wac_named_contact): a session that ends
+	// has no client left to clear a name for. With the mapping, so a write racing it either
+	// landed already or finds no pairing and is refused.
+	return c.unbind(ctx, sid, alsoDesired)
 }
 
 // JID reports which device a session is bound to, and whether it is bound at all.
@@ -656,8 +648,24 @@ func (c *Container) lookup(ctx context.Context, sid string) (types.JID, bool, er
 	return jid, true, nil
 }
 
-func (c *Container) unbind(ctx context.Context, sid string) error {
-	if _, err := c.db.ExecContext(ctx, c.rebind(`DELETE FROM wac_session_device WHERE sid = ?`), sid); err != nil {
+// unbind drops the session's mapping and, with forgetNamed, the record of what its client
+// was shown, in one transaction: a forget that stops between the two would leave the record
+// for a later pairing of the same account to take as a repair's.
+func (c *Container) unbind(ctx context.Context, sid string, forgetNamed bool) error {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, c.rebind(`DELETE FROM wac_session_device WHERE sid = ?`), sid); err != nil {
+		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
+	}
+	if forgetNamed {
+		if _, err := tx.ExecContext(ctx, c.rebind(`DELETE FROM wac_named_contact WHERE sid = ?`), sid); err != nil {
+			return fmt.Errorf("store: forget the named contacts of %s: %w", sid, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: drop the mapping of %s: %w", sid, err)
 	}
 	return nil

@@ -1,10 +1,12 @@
 package whatsmeow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -593,6 +595,13 @@ func TestARecordKeepsTheAddressAnEntryLeftOut(t *testing.T) {
 			[]store.NamedContact{{Phone: "5511999990101", LID: "200"}},
 			[]contactUpdate{named("", "200", ""), named("5511999990101", "", "Bia")},
 			[]store.NamedContact{{Phone: "5511999990101"}}},
+		{"a row by the number and one by the number and LID are one person, cleared at once",
+			[]store.NamedContact{{Phone: "5511999990101"}, {Phone: "5511999990101", LID: "200"}},
+			[]contactUpdate{named("5511999990101", "", "")}, nil},
+		{"and named again they merge into one row",
+			[]store.NamedContact{{Phone: "5511999990101"}, {Phone: "5511999990101", LID: "200"}},
+			[]contactUpdate{named("5511999990101", "", "Ana")},
+			[]store.NamedContact{{Phone: "5511999990101", LID: "200"}}},
 		{"a later entry that names one of them settles it",
 			[]store.NamedContact{{Phone: "5511999990101", LID: "200"}, {Phone: "5511999990101", LID: "202"}},
 			[]contactUpdate{named("5511999990101", "", "Bia"), named("", "200", "")},
@@ -660,6 +669,109 @@ func TestABookClearsANumbersPreviousHolderByTheirLID(t *testing.T) {
 	if got := onRecord(t, session); !slices.Equal(got, []store.NamedContact{{Phone: phone.User, LID: newLID.User}}) {
 		t.Errorf("on record after: %v, want the new holder alone", got)
 	}
+}
+
+// A number this account has since seen paired with another LID has changed hands even
+// when its new holder is not in the book: the clear of the one who left names them by
+// their LID alone, and does not tell the client the number is theirs again.
+func TestABookClearsANumbersPreviousHolderTheBookDoesNotName(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{Phone: "5511999990101", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	knownPair(t, session, phoneJID("5511999990101"), waTypes.NewJID("202", waTypes.HiddenUserServer))
+	drain(t, session)
+	saveContact(t, session, "5511999990102", "", "Bruno")
+
+	var cleared []map[string]any
+	for _, contact := range fullSync(t, session) {
+		if contact["saved_name"] == nil {
+			cleared = append(cleared, contact)
+		}
+	}
+	if len(cleared) != 1 {
+		t.Fatalf("the book cleared %v, want the previous holder once", cleared)
+	}
+	if party, _ := cleared[0]["party"].(map[string]any); party["lid"] != "201" || party["phone"] != nil {
+		t.Errorf("the clear names %v, want the previous holder by their LID alone", party)
+	}
+}
+
+// The same holds the other way: a LID this account has since seen paired with another
+// number is not cleared under it, and the clear names the person by their number alone.
+func TestABookClearsByTheNumberALIDThatMovedLeftBehind(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{Phone: "5511999990101", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	knownPair(t, session, phoneJID("5511999990103"), waTypes.NewJID("201", waTypes.HiddenUserServer))
+	drain(t, session)
+	saveContact(t, session, "5511999990102", "", "Bruno")
+
+	var cleared []map[string]any
+	for _, contact := range fullSync(t, session) {
+		if contact["saved_name"] == nil {
+			cleared = append(cleared, contact)
+		}
+	}
+	if len(cleared) != 1 {
+		t.Fatalf("the book cleared %v, want the person once", cleared)
+	}
+	if party, _ := cleared[0]["party"].(map[string]any); party["phone"] != "5511999990101" || party["lid"] != nil {
+		t.Errorf("the clear names %v, want the person by their number alone", party)
+	}
+}
+
+// Whether the device holds the snapshot is read before the book, so a snapshot that lands
+// while the book is read is never taken for the one the book came from.
+func TestABookAsksForTheSnapshotBeforeReadingTheBook(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	saveContact(t, session, "5511999990102", "", "Bruno")
+	snapshotTaken(t, session)
+	var order []string
+	var mu sync.Mutex
+	note := func(what string) { mu.Lock(); order = append(order, what); mu.Unlock() }
+	client := session.current()
+	client.Store.AppState = &orderedAppState{AppStateStore: client.Store.AppState, note: note}
+	client.Store.Contacts = &orderedContacts{ContactStore: client.Store.Contacts, note: note}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	contactUpdates(t, session)
+	drain(t, session)
+	version, book := slices.Index(order, "version"), slices.Index(order, "book")
+	if version < 0 || book < 0 || version > book {
+		t.Errorf("the store was read in the order %v, want the snapshot's version before the book", order)
+	}
+}
+
+type orderedAppState struct {
+	waStore.AppStateStore
+	note func(string)
+}
+
+func (o *orderedAppState) GetAppStateVersion(ctx context.Context, name string) (version uint64, hash [128]byte, err error) {
+	o.note("version")
+	return o.AppStateStore.GetAppStateVersion(ctx, name)
+}
+
+type orderedContacts struct {
+	waStore.ContactStore
+	note func(string)
+}
+
+func (o *orderedContacts) GetAllContacts(ctx context.Context) (map[waTypes.JID]waTypes.ContactInfo, error) {
+	o.note("book")
+	return o.ContactStore.GetAllContacts(ctx)
 }
 
 // A clear queued behind a book that already clears the person is in the book, the way a

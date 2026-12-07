@@ -400,11 +400,18 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		}
 		return refused.Load() || s.putNamed(job.account, drop, nil)
 	}
+	// Whether the device holds the phone's snapshot is read before the book, so a snapshot
+	// that lands in between is one the book may already have and is never taken as one it
+	// was read from.
+	synced, ok := s.holdsTheSnapshot()
+	if !ok {
+		return false
+	}
 	book, ok := s.readAddressBook()
 	if !ok {
 		return false
 	}
-	record, gone, departed, ok := s.goneFromBook(job.account, book)
+	record, gone, departed, ok := s.goneFromBook(job.account, book, synced)
 	if !ok {
 		return false
 	}
@@ -498,9 +505,8 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 // and a book read from it before the sync lands would clear every name the client has. The
 // record is not readable without a store answering, and a book published without it would
 // leave those names standing, so a failed read keeps the book for the next connection.
-func (s *Session) goneFromBook(account string, book []contactUpdate) (record *namedRecord, gone []contactUpdate, departed []protocol.Party, ok bool) {
-	client := s.current()
-	if _, readable := s.contactStore(); !readable || account == "" || client == nil || client.Store == nil || client.Store.AppState == nil {
+func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool) (record *namedRecord, gone []contactUpdate, departed []protocol.Party, ok bool) {
+	if _, readable := s.contactStore(); !readable || account == "" {
 		return newNamedRecord(nil), nil, nil, true
 	}
 	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
@@ -511,12 +517,7 @@ func (s *Session) goneFromBook(account string, book []contactUpdate) (record *na
 		return nil, nil, nil, false
 	}
 	record = newNamedRecord(rows)
-	synced, _, err := client.Store.AppState.GetAppStateVersion(reading, string(appstate.WAPatchCriticalUnblockLow))
-	if err != nil {
-		s.log.Warn().Err(err).Msg("could not read whether the address book has been synced")
-		return nil, nil, nil, false
-	}
-	if synced == 0 {
+	if !synced {
 		return record, nil, nil, true
 	}
 	shows := newNamedRecord(nil)
@@ -528,11 +529,16 @@ func (s *Session) goneFromBook(account string, book []contactUpdate) (record *na
 		if len(shows.samePeople(&party)) > 0 {
 			continue
 		}
+		// An address is held by somebody else when the book names them under it, or when
+		// what this account has seen since pairs it with another address: a number whose new
+		// holder is not in the book has still changed hands.
 		var unambiguous protocol.Party
-		if party.Phone != "" && len(shows.byKey["phone:"+party.Phone]) == 0 {
+		if party.Phone != "" && len(shows.byKey["phone:"+party.Phone]) == 0 &&
+			!s.pairedElsewhere(waTypes.NewJID(party.Phone, waTypes.DefaultUserServer), party.LID) {
 			unambiguous.Phone = party.Phone
 		}
-		if party.LID != "" && len(shows.byKey["lid:"+party.LID]) == 0 {
+		if party.LID != "" && len(shows.byKey["lid:"+party.LID]) == 0 &&
+			!s.pairedElsewhere(waTypes.NewJID(party.LID, waTypes.HiddenUserServer), party.Phone) {
 			unambiguous.LID = party.LID
 		}
 		if unambiguous.Phone == "" && unambiguous.LID == "" {
@@ -544,6 +550,35 @@ func (s *Session) goneFromBook(account string, book []contactUpdate) (record *na
 		gone = append(gone, contactUpdate{Party: unambiguous})
 	}
 	return record, gone, departed, true
+}
+
+// holdsTheSnapshot reports whether this device holds the phone's snapshot of the address
+// book: a device paired anew, after a repair for one, starts with an empty contact table,
+// and a book read from it before the snapshot lands says nothing about who is gone. The
+// second result is false when that cannot be read.
+func (s *Session) holdsTheSnapshot() (synced, ok bool) {
+	client := s.current()
+	if client == nil || client.Store == nil || client.Store.AppState == nil {
+		return false, true
+	}
+	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
+	defer done()
+	version, _, err := client.Store.AppState.GetAppStateVersion(reading, string(appstate.WAPatchCriticalUnblockLow))
+	if err != nil {
+		s.log.Warn().Err(err).Msg("could not read whether the address book has been synced")
+		return false, false
+	}
+	return version > 0, true
+}
+
+// pairedElsewhere reports whether this account has seen jid paired with an address other
+// than other. An empty other has nothing to disagree with.
+func (s *Session) pairedElsewhere(jid waTypes.JID, other string) bool {
+	if other == "" {
+		return false
+	}
+	alt, known := s.aliases.lookup(s, jid)
+	return known && alt.User != other
 }
 
 // pairedAccount is the account the session is paired with, by its number, or "" before a
@@ -636,7 +671,8 @@ func (r *namedRecord) samePeople(party *protocol.Party) []store.NamedContact {
 // know them by together, and a `null` takes them off. A row of somebody else who shares an
 // address stays. An entry that two rows could both be, rows that disagree with each other,
 // changes nothing: it names a number that changed hands by that number alone, and the
-// record keeps both people until an entry says which one it is.
+// record keeps both people until an entry says which one it is. Rows that only differ by
+// an address one of them lacks are one person, and merge.
 func (r *namedRecord) apply(entries []contactUpdate) (drop, add []store.NamedContact) {
 	was := make(map[store.NamedContact]bool)
 	touch := func(row store.NamedContact) {
@@ -648,7 +684,7 @@ func (r *namedRecord) apply(entries []contactUpdate) (drop, add []store.NamedCon
 		entry := &entries[i]
 		party := entry.Party
 		matches := r.samePeople(&party)
-		if len(matches) > 1 {
+		if !compatible(matches) {
 			continue
 		}
 		merged := store.NamedContact{Phone: party.Phone, LID: party.LID}
@@ -678,6 +714,28 @@ func (r *namedRecord) apply(entries []contactUpdate) (drop, add []store.NamedCon
 	sortNamed(drop)
 	sortNamed(add)
 	return drop, add
+}
+
+// compatible reports whether these rows can all be one person: no two of them name a
+// different number, or a different LID. A row by the number alone and one by the number
+// and the LID are one person whose LID was learned in between.
+func compatible(rows []store.NamedContact) bool {
+	var phone, lid string
+	for _, row := range rows {
+		if row.Phone != "" {
+			if phone != "" && phone != row.Phone {
+				return false
+			}
+			phone = row.Phone
+		}
+		if row.LID != "" {
+			if lid != "" && lid != row.LID {
+				return false
+			}
+			lid = row.LID
+		}
+	}
+	return true
 }
 
 func sortNamed(rows []store.NamedContact) {
