@@ -335,36 +335,53 @@ func TestTheNextOwnerClearsANameThePreviousOneGave(t *testing.T) {
 	}
 }
 
-// Pairing another account on the session leaves the last one's names behind: the next
-// account's book has nothing of theirs to clear, and they stay on the last one's record.
+// Pairing another account on the session leaves the last one's names behind: the book of
+// the next account's device has nothing of theirs to clear, goes on the next account's
+// record, and the last one's record stays as it was.
 func TestAnotherAccountsBookDoesNotClearTheLastOnesNames(t *testing.T) {
 	t.Parallel()
 
-	session, _ := newTestSession(t, "5511999990001")
+	session, container := newTestSession(t, "5511999990001")
 	drain(t, session)
 	renameOnThePhone(t, session, "5511999990101", "Ana")
 	contactUpdates(t, session)
 	drain(t, session)
 
+	previous := session.current().Store
 	next := waTypes.JID{User: "5511999990009", Device: 13, Server: waTypes.DefaultUserServer}
+	device := container.Devices().NewDevice()
+	device.ID = &next
+	device.Account = previous.Account
+	if err := device.Save(t.Context()); err != nil {
+		t.Fatalf("save the next account's device: %v", err)
+	}
+	if err := device.Contacts.PutContactName(t.Context(), phoneJID("5511999990102"), "", "Bruno"); err != nil {
+		t.Fatalf("file Bruno on the next account's device: %v", err)
+	}
+	if err := device.AppState.PutAppStateVersion(t.Context(), string(appstate.WAPatchCriticalUnblockLow), 1, [128]byte{}); err != nil {
+		t.Fatalf("store the next account's book version: %v", err)
+	}
 	if err := session.store.Bind(t.Context(), next); err != nil {
 		t.Fatalf("Bind: %v", err)
 	}
-	session.aliases.forget()
-	session.mu.Lock()
-	session.phone = next.User // the session now speaks for the next account
-	session.mu.Unlock()
-	emptyRow(t, session, phoneJID("5511999990101"))
-	saveContact(t, session, "5511999990102", "", "Bruno")
-	contacts := fullSync(t, session)
+	if err := session.rebuild(t.Context()); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	if now := session.current().Store; now == previous || now.ID == nil || *now.ID != next || session.pairedAccount() != next.User {
+		t.Fatalf("the session is on %v for %s, want the next account's device", now.ID, session.pairedAccount())
+	}
+
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	contacts := contactUpdates(t, session)
+	drain(t, session)
 	if said := entriesFor(contacts, "5511999990101", ""); len(said) != 0 {
 		t.Fatalf("the next account's book said %v about the last one's contact", said)
 	}
 	if said := entriesFor(contacts, "5511999990102", ""); len(said) != 1 || said[0] != "Bruno" {
-		t.Fatalf("the next account's book said %v about its own contact, want Bruno", said)
+		t.Fatalf("the next account's book said %v about its own contact, want Bruno, read from its device", said)
 	}
 	people, err := session.store.Named(t.Context(), next.User)
-	if err != nil || len(people) != 1 || people[0].Phone != "5511999990102" {
+	if err != nil || !slices.Equal(people, []store.NamedContact{{Phone: "5511999990102"}}) {
 		t.Fatalf("the next account's record holds %v (%v), want Bruno alone", people, err)
 	}
 	last, err := session.store.Named(t.Context(), "5511999990001")
