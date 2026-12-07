@@ -498,8 +498,9 @@ func TestABookWaitsWhenTheSnapshotsVersionCannotBeRead(t *testing.T) {
 
 	session, container := onRecordWithAna(t)
 	snapshotTaken(t, session)
-	if _, err := container.DB().ExecContext(t.Context(), `DROP TABLE whatsmeow_app_state_version`); err != nil {
-		t.Fatalf("drop the versions: %v", err)
+	// Renamed rather than dropped: under PostgreSQL other tables hold foreign keys to it.
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version RENAME TO whatsmeow_app_state_version_gone`); err != nil {
+		t.Fatalf("hide the versions: %v", err)
 	}
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
 	drain(t, session)
