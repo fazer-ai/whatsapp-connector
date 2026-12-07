@@ -140,6 +140,12 @@ type contactQueue struct {
 	again bool
 	// opened is whether this session has queued the book of its first connection.
 	opened bool
+	// shown is the last book that reached the stream, by address, and shownGeneration the
+	// account it was read for. A change queued with it that the book already moved past is
+	// one `overtaken` drops. Let go once the queue empties, so an idle session does not
+	// keep a copy of the book.
+	shown           map[string]*contactUpdate
+	shownGeneration uint64
 }
 
 // contactChanged queues one contact the phone saved, renamed or emptied (#433).
@@ -326,6 +332,7 @@ func (s *Session) contactWorker() {
 		s.contacts.mu.Lock()
 		if len(s.contacts.jobs) == 0 {
 			s.contacts.running = false
+			s.contacts.shown = nil
 			s.contacts.mu.Unlock()
 			return
 		}
@@ -486,6 +493,9 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 			return false
 		}
 	}
+	s.contacts.mu.Lock()
+	s.contacts.shown, s.contacts.shownGeneration = shows, job.generation
+	s.contacts.mu.Unlock()
 	return true
 }
 
@@ -843,12 +853,17 @@ func samePerson(a, b *protocol.Party) bool {
 }
 
 // overtaken is a change whose own row in the store holds another name by the time it is
-// published. whatsmeow writes every change of a patch before it reports the first, so that
-// is a later change of the same address, reported after this one and queued behind it:
-// published first, this one would show the client a name the person no longer has. A store
-// that does not answer publishes the change as it is, and so does a change whose address
-// now belongs to somebody else: the row is theirs, and the change is the only word about
-// the person it named.
+// published, and that something later shows the same person past. whatsmeow writes every
+// change of a patch before it reports the first, so the row can hold a later change of the
+// same address, reported after this one and queued behind it: published first, this one
+// would show the client a name the person no longer has. A store that does not answer
+// publishes the change as it is.
+//
+// The row alone is not enough (#457): a patch that hands a number from one holder to the
+// next writes the second holder's name into the number's row before the first holder's
+// change goes out, and the change is the client's only word about the first holder. So it
+// goes only when a change behind it in the queue is the same person, or when the last book
+// on the stream showed the same person under the name the row holds now.
 func (s *Session) overtaken(job *contactJob) bool {
 	contacts, readable := s.contactStore()
 	if !readable || job.under.IsEmpty() {
@@ -867,10 +882,32 @@ func (s *Session) overtaken(job *contactJob) bool {
 	if savedNameOf(row.FirstName, row.FullName) == said {
 		return false
 	}
-	looking, finished := s.looking()
-	now := s.addresses(looking, job.under)
-	finished()
-	return samePerson(&job.update.Party, &now)
+	return s.movedPast(job, savedNameOf(row.FirstName, row.FullName))
+}
+
+// movedPast is a change the queue or the last book shows the same person past: a change of
+// theirs behind it, or a book entry for them with the name their row holds now. A change
+// behind it from another account needs no check: this one is then of an account the
+// session no longer has, and the claim refuses it either way.
+func (s *Session) movedPast(job *contactJob, current string) bool {
+	s.contacts.mu.Lock()
+	defer s.contacts.mu.Unlock()
+	party := &job.update.Party
+	for i := 1; i < len(s.contacts.jobs); i++ {
+		later := &s.contacts.jobs[i]
+		if !later.book && samePerson(party, &later.update.Party) {
+			return true
+		}
+	}
+	if s.contacts.shownGeneration != job.generation {
+		return false
+	}
+	for _, key := range partyKeys(party) {
+		if entry, listed := s.contacts.shown[key]; listed && *entry.SavedName == current && samePerson(party, &entry.Party) {
+			return true
+		}
+	}
+	return false
 }
 
 func updateOf(named *protocol.Party) contactUpdate {

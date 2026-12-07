@@ -338,7 +338,9 @@ type serialContacts struct {
 	cache chan struct{}
 }
 
-// take waits for the store, or for ctx to end.
+// take waits for the store, or for ctx to end. A write that gives up here is a write that
+// did not land, and goes through witnessed like one the store refused (#457): a caller
+// watching its writes would otherwise confirm what was never filed.
 func (s serialContacts) take(ctx context.Context) error {
 	select {
 	case s.cache <- struct{}{}:
@@ -360,7 +362,7 @@ func (s serialContacts) GetContact(ctx context.Context, user types.JID) (types.C
 
 func (s serialContacts) PutPushName(ctx context.Context, user types.JID, pushName string) (changed bool, previous string, err error) {
 	if err := s.take(ctx); err != nil {
-		return false, "", err
+		return false, "", witnessed(ctx, err)
 	}
 	defer s.give()
 	return s.ContactStore.PutPushName(ctx, user, pushName)
@@ -368,7 +370,7 @@ func (s serialContacts) PutPushName(ctx context.Context, user types.JID, pushNam
 
 func (s serialContacts) PutBusinessName(ctx context.Context, user types.JID, businessName string) (changed bool, previous string, err error) {
 	if err := s.take(ctx); err != nil {
-		return false, "", err
+		return false, "", witnessed(ctx, err)
 	}
 	defer s.give()
 	return s.ContactStore.PutBusinessName(ctx, user, businessName)
@@ -376,7 +378,7 @@ func (s serialContacts) PutBusinessName(ctx context.Context, user types.JID, bus
 
 func (s serialContacts) PutContactName(ctx context.Context, user types.JID, fullName, firstName string) error {
 	if err := s.take(ctx); err != nil {
-		return err
+		return witnessed(ctx, err)
 	}
 	defer s.give()
 	return s.ContactStore.PutContactName(ctx, user, fullName, firstName)
@@ -384,7 +386,7 @@ func (s serialContacts) PutContactName(ctx context.Context, user types.JID, full
 
 func (s serialContacts) PutAllContactNames(ctx context.Context, contacts []store.ContactEntry) error {
 	if err := s.take(ctx); err != nil {
-		return err
+		return witnessed(ctx, err)
 	}
 	defer s.give()
 	return s.ContactStore.PutAllContactNames(ctx, contacts)
@@ -392,7 +394,7 @@ func (s serialContacts) PutAllContactNames(ctx context.Context, contacts []store
 
 func (s serialContacts) PutManyRedactedPhones(ctx context.Context, entries []store.RedactedPhoneEntry) error {
 	if err := s.take(ctx); err != nil {
-		return err
+		return witnessed(ctx, err)
 	}
 	defer s.give()
 	return s.ContactStore.PutManyRedactedPhones(ctx, entries)
