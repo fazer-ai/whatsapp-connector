@@ -374,7 +374,8 @@ func TestAnotherAccountsBookDoesNotClearTheLastOnesNames(t *testing.T) {
 }
 
 // A publish that settles after the session paired another account went to the last
-// account's client, and the next account's record does not take its names.
+// account's client, and the next account's record does not take its names. The last
+// account's record keeps the one written before the publish.
 func TestAPublishForTheLastAccountIsNotRecordedForTheNext(t *testing.T) {
 	t.Parallel()
 
@@ -394,10 +395,11 @@ func TestAPublishForTheLastAccountIsNotRecordedForTheNext(t *testing.T) {
 	if left != 0 {
 		t.Errorf("the publish left %d jobs to try again, for a record that is not this account's any more", left)
 	}
-	for _, account := range []string{"5511999990009", "5511999990001"} {
-		if people, err := session.store.Named(t.Context(), account); err != nil || len(people) != 0 {
-			t.Fatalf("on the record of %s: %v (%v)", account, people, err)
-		}
+	if people, err := session.store.Named(t.Context(), "5511999990009"); err != nil || len(people) != 0 {
+		t.Fatalf("on the record of the next account: %v (%v), want nothing", people, err)
+	}
+	if people, err := session.store.Named(t.Context(), "5511999990001"); err != nil || !slices.Equal(people, []store.NamedContact{{Phone: "5511999990101"}}) {
+		t.Fatalf("on the record of the last account: %v (%v), want Ana, written before her publish", people, err)
 	}
 }
 
