@@ -266,3 +266,49 @@ func TestARenameTheLastBookClearedPastIsNotPublished(t *testing.T) {
 	}
 	nothingElseQueued(t, session)
 }
+
+// The number's next holder renames it on the phone while the session still pairs the
+// number with its previous holder, so the change is queued under the previous holder's LID
+// without its report naming one. Once the new pairing is learned, that change does not
+// stand for the previous holder's.
+func TestAChangeQueuedUnderACachedLIDDoesNotDropTheLIDsOwnChange(t *testing.T) {
+	t.Parallel()
+
+	session, release := heldBehindCarla(t)
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana"), LidJID: proto.String("902001@lid")}})
+	saveContact(t, session, phone.User, "", "Bia")
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Bia")}}) // the number alone
+	looking, done := session.looking()
+	session.aliases.observe(looking, phone, waTypes.NewJID("902002", waTypes.HiddenUserServer)) // the new holder is learned
+	done()
+	release()
+
+	if got := lidAndName(t, session); got != "902001/Ana" {
+		t.Fatalf("published %s first, want the previous holder's change", got)
+	}
+}
+
+// Two books queued together: the first clears a person, the second rightly says nothing
+// more about them. The clear still stands for an older rename queued behind both.
+func TestAClearFromAnEarlierBookStillStandsForAnOlderRename(t *testing.T) {
+	t.Parallel()
+
+	session, _ := onRecordWithAna(t) // Ana on record, her row emptied since
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+	bookSynced(t, session)
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	session.handle(&waEvents.Contact{JID: phoneJID("5511999990101"), Action: &waSyncAction.ContactAction{FullName: proto.String("Ana B")}})
+	held.Settle(nil)
+
+	first := contactUpdates(t, session)
+	if said := entriesFor(first, "5511999990101", ""); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the first book said %v about Ana, want her clear", said)
+	}
+	second := contactUpdates(t, session)
+	if said := entriesFor(second, "5511999990101", ""); len(said) != 0 {
+		t.Fatalf("the second book said %v about Ana, want nothing", said)
+	}
+	nothingElseQueued(t, session)
+}

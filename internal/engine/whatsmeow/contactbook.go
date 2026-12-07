@@ -112,6 +112,10 @@ type contactJob struct {
 	update     contactUpdate
 	// under is the address a change arrived on, whose row whatsmeow wrote it to.
 	under waTypes.JID
+	// reportedLID is a change whose report carried the LID itself. The party's LID can
+	// also come from what the session had paired with the number, which may be the
+	// number's previous holder.
+	reportedLID bool
 	// account is the account the job is for, whose record its publish goes on (#440).
 	account string
 }
@@ -140,10 +144,10 @@ type contactQueue struct {
 	again bool
 	// opened is whether this session has queued the book of its first connection.
 	opened bool
-	// shown is the last book that reached the stream, by address, and shownGeneration the
-	// account it was read for. A change queued with it that the book already moved past is
-	// one `overtaken` drops. Let go once the queue empties, so an idle session does not
-	// keep a copy of the book.
+	// shown is what the books on the stream said, by address, and shownGeneration the
+	// account they were read for (see onStream). A change queued with them that a book
+	// already moved past is one `overtaken` drops. Let go once the queue empties, so an
+	// idle session does not keep a copy of the book.
 	shown           map[string]*contactUpdate
 	shownGeneration uint64
 }
@@ -158,8 +162,10 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 		return
 	}
 	jids := []waTypes.JID{event.JID}
+	reportedLID := event.JID.Server == waTypes.HiddenUserServer
 	if lid, err := waTypes.ParseJID(event.Action.GetLidJID()); err == nil && !lid.IsEmpty() {
 		jids = append(jids, lid)
+		reportedLID = true
 	}
 	looking, done := s.looking()
 	defer done()
@@ -172,7 +178,7 @@ func (s *Session) contactChanged(event *waEvents.Contact) {
 	named.SavedName = savedNameOf(event.Action.GetFirstName(), event.Action.GetFullName())
 	// Taken before the store is touched below, so the change is dated when it was learned
 	// and not after a write that can take as long as the store does.
-	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named), under: event.JID, account: s.pairedAccount()}
+	job := &contactJob{generation: s.aliases.learning(), learned: s.learned(), update: updateOf(&named), under: event.JID, account: s.pairedAccount(), reportedLID: reportedLID}
 	s.fileOnBothRows(event, &named, job.generation)
 	s.queueContacts(job)
 }
@@ -489,21 +495,11 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		if !s.publishSettled(protocol.EventContactUpdated, contactUpdated{Contacts: batch}, learned, claim) {
 			return false
 		}
+		s.onStream(job.generation, batch)
 		if !refused.Load() && !s.putNamed(job.account, drop, nil) {
 			return false
 		}
 	}
-	// The clears went out too, and a rename the book cleared past is as old as one it
-	// renamed past. They take no key a name holds: a clear carries only addresses nobody in
-	// the book has.
-	for i := range gone {
-		for _, key := range partyKeys(&gone[i].Party) {
-			shows[key] = &gone[i]
-		}
-	}
-	s.contacts.mu.Lock()
-	s.contacts.shown, s.contacts.shownGeneration = shows, job.generation
-	s.contacts.mu.Unlock()
 	return true
 }
 
@@ -765,6 +761,25 @@ func sortNamed(rows []store.NamedContact) {
 	})
 }
 
+// onStream keeps a book batch the stream took, by address, for `overtaken`: its names and
+// its clears both say where the person stands, and a rename older than either would take
+// the client back. Batches add to what earlier books of the same account left while the
+// queue has not emptied, a later entry for an address taking the earlier one's place, so a
+// clear the first book sent is not forgotten by a second book that, rightly, says nothing
+// more about the person.
+func (s *Session) onStream(generation uint64, batch []contactUpdate) {
+	s.contacts.mu.Lock()
+	defer s.contacts.mu.Unlock()
+	if s.contacts.shown == nil || s.contacts.shownGeneration != generation {
+		s.contacts.shown, s.contacts.shownGeneration = make(map[string]*contactUpdate, 2*len(batch)), generation
+	}
+	for i := range batch {
+		for _, key := range partyKeys(&batch[i].Party) {
+			s.contacts.shown[key] = &batch[i]
+		}
+	}
+}
+
 // readAddressBook is every contact the store holds a saved name for, one entry per person.
 func (s *Session) readAddressBook() ([]contactUpdate, bool) {
 	contacts, readable := s.contactStore()
@@ -920,14 +935,15 @@ func (s *Session) stillTheirs(job *contactJob) bool {
 // patch wrote a number's new holder into its row, and before the new LID was reported,
 // shows that name under the previous holder: once the number is known to be somebody
 // else's, the entry is about the row, not about this person. The same holds for a change
-// behind it that names the number alone, which is the next holder's as much as theirs.
+// behind it whose report named the number alone, which is the next holder's as much as
+// theirs whatever LID the session had paired with the number when it was queued.
 func (s *Session) movedPast(job *contactJob, current string, rowIsTheirs bool) bool {
 	s.contacts.mu.Lock()
 	defer s.contacts.mu.Unlock()
 	party := &job.update.Party
 	for i := 1; i < len(s.contacts.jobs); i++ {
 		later := &s.contacts.jobs[i]
-		byNumberAlone := party.LID != "" && later.update.Party.LID == ""
+		byNumberAlone := party.LID != "" && !later.reportedLID
 		if !later.book && samePerson(party, &later.update.Party) && (!byNumberAlone || rowIsTheirs) {
 			return true
 		}
