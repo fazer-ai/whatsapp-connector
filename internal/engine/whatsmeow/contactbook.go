@@ -321,16 +321,16 @@ func (s *Session) contactsConnected() {
 	first := !s.contacts.opened && paired
 	s.contacts.opened = s.contacts.opened || paired
 	s.contacts.mu.Unlock()
-	// Read outside the queue's lock, which the dispatch takes to queue every change.
-	var snapshot snapshotState
+	// Read outside the queue's lock, which the dispatch takes to queue every change, and
+	// dated before it, when the book was asked for.
+	var job contactJob
 	if first {
-		snapshot = s.snapshotNow()
+		job = contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount()}
+		job.snapshot = s.snapshotNow()
 	}
 	s.contacts.mu.Lock()
 	if first {
-		s.contacts.jobs = append(s.contacts.jobs,
-			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount(),
-				snapshot: snapshot})
+		s.contacts.jobs = append(s.contacts.jobs, job)
 	}
 	if s.contacts.running {
 		s.contacts.again = true
@@ -439,17 +439,19 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		}
 		return refused.Load() || s.putNamed(job.account, drop, nil)
 	}
-	book, ok := s.readAddressBook()
-	if !ok {
-		return false
-	}
 	snapshot := job.snapshot
 	if snapshot == snapshotUnknown {
 		// Asked when the book was queued and not answered: the clears wait for an answer,
-		// and the book for the next connection when there is none now.
+		// and the book for the next connection when there is none now. Asked before the
+		// book is read, so a snapshot that lands in between is not taken for one the
+		// table read before it already held.
 		if snapshot = s.snapshotNow(); snapshot == snapshotUnknown {
 			return false
 		}
+	}
+	book, ok := s.readAddressBook()
+	if !ok {
+		return false
 	}
 	record, gone, departed, ok := s.goneFromBook(job.account, book, snapshot == snapshotHeld)
 	if !ok {
@@ -588,6 +590,7 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 	for i := range book {
 		shows.put(store.NamedContact{Phone: book[i].Party.Phone, LID: book[i].Party.LID})
 	}
+	said := make(map[protocol.Party]bool)
 	for _, person := range rows {
 		party := partyOf(person)
 		// In the book when an entry is them, or is somebody on record as them under another
@@ -625,7 +628,8 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 		departed = append(departed, party)
 		// One person can be on record twice by one LID with two numbers, rows that never
 		// merge: one clear says it for both.
-		if !slices.ContainsFunc(gone, func(said contactUpdate) bool { return said.Party == unambiguous }) {
+		if !said[unambiguous] {
+			said[unambiguous] = true
 			gone = append(gone, contactUpdate{Party: unambiguous})
 		}
 	}

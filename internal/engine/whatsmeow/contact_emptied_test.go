@@ -1016,3 +1016,40 @@ func TestALIDOnRecordWithTwoNumbersIsClearedOnceAndForAll(t *testing.T) {
 		t.Fatalf("the next book said %v about the LID, want nothing", said)
 	}
 }
+
+// A version the queue could not read is asked again before the book is read, not after:
+// a snapshot that lands between the two would otherwise be taken for one the table already
+// held when it was read empty.
+func TestABookAsksAgainForTheVersionBeforeReadingTheBook(t *testing.T) {
+	t.Parallel()
+
+	session, container := newTestSession(t, "5511999990001")
+	drain(t, session)
+	saveContact(t, session, "5511999990102", "", "Bruno")
+	snapshotTaken(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version RENAME TO whatsmeow_app_state_version_gone`); err != nil {
+		t.Fatalf("hide the versions: %v", err)
+	}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow}) // queued unknown
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version_gone RENAME TO whatsmeow_app_state_version`); err != nil {
+		t.Fatalf("bring the versions back: %v", err)
+	}
+	var order []string
+	var mu sync.Mutex
+	note := func(what string) { mu.Lock(); order = append(order, what); mu.Unlock() }
+	client := session.current()
+	client.Store.AppState = &orderedAppState{AppStateStore: client.Store.AppState, note: note}
+	client.Store.Contacts = &orderedContacts{ContactStore: client.Store.Contacts, note: note}
+	held.Settle(nil)
+	contactUpdates(t, session)
+	drain(t, session)
+
+	mu.Lock()
+	defer mu.Unlock()
+	version, book := slices.Index(order, "version"), slices.Index(order, "book")
+	if version < 0 || book < 0 || version > book {
+		t.Errorf("the store was read in the order %v, want the version asked again before the book", order)
+	}
+}
