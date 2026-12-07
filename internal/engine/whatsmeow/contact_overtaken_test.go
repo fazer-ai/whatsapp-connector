@@ -2,7 +2,6 @@ package whatsmeow
 
 import (
 	"fmt"
-	"runtime"
 	"testing"
 
 	"go.mau.fi/whatsmeow/appstate"
@@ -200,15 +199,7 @@ func TestABookIsNotHeldAgainstAChangeThatArrivesOnceTheQueueIsEmpty(t *testing.T
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
 	release()
 	contactUpdates(t, session) // the book, with Ana C
-	for {
-		session.contacts.mu.Lock()
-		running := session.contacts.running
-		session.contacts.mu.Unlock()
-		if !running {
-			break
-		}
-		runtime.Gosched()
-	}
+	drain(t, session)          // the worker stops, with the queue empty
 
 	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana B")}})
 	if got := lidAndName(t, session); got != "<nil>/Ana B" {
@@ -234,4 +225,44 @@ func TestABookOfThePreviousAccountDoesNotDropAChangeOfTheNext(t *testing.T) {
 	if got := lidAndName(t, session); got != "<nil>/Ana B" {
 		t.Fatalf("published %s, want the next account's change", got)
 	}
+}
+
+// The previous holder of a number moves to another one, and the number's next holder is
+// reported by the number alone, before their LID is known. That change is about the number,
+// which is no longer the previous holder's: it does not stand for their change.
+func TestAChangeByTheNumberAloneDoesNotDropAChangeOfWhoeverLeftIt(t *testing.T) {
+	t.Parallel()
+
+	session, release := heldBehindCarla(t)
+	phone := waTypes.NewJID("5511999990101", waTypes.DefaultUserServer)
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Ana"), LidJID: proto.String("902001@lid")}})
+	looking, done := session.looking()
+	session.aliases.observe(looking, waTypes.NewJID("5511999990105", waTypes.DefaultUserServer), waTypes.NewJID("902001", waTypes.HiddenUserServer)) // Ana's new number
+	done()
+	saveContact(t, session, phone.User, "", "Bia")
+	session.handle(&waEvents.Contact{JID: phone, Action: &waSyncAction.ContactAction{FullName: proto.String("Bia")}})
+	release()
+
+	if got := lidAndName(t, session); got != "902001/Ana" {
+		t.Fatalf("published %s first, want the previous holder's change", got)
+	}
+}
+
+// A book that cleared a person stands for the clear the way a name stands for a rename: an
+// older rename still in the queue would put back a name the client was just told is gone.
+func TestARenameTheLastBookClearedPastIsNotPublished(t *testing.T) {
+	t.Parallel()
+
+	session, _ := onRecordWithAna(t) // Ana on record, her row emptied since
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+	bookSynced(t, session)
+	session.handle(&waEvents.Contact{JID: phoneJID("5511999990101"), Action: &waSyncAction.ContactAction{FullName: proto.String("Ana B")}})
+	held.Settle(nil)
+
+	contacts := contactUpdates(t, session) // the book, with Carla and Ana's clear
+	if said := entriesFor(contacts, "5511999990101", ""); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the book said %v about Ana, want her clear", said)
+	}
+	nothingElseQueued(t, session)
 }

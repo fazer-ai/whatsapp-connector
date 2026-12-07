@@ -493,6 +493,14 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 			return false
 		}
 	}
+	// The clears went out too, and a rename the book cleared past is as old as one it
+	// renamed past. They take no key a name holds: a clear carries only addresses nobody in
+	// the book has.
+	for i := range gone {
+		for _, key := range partyKeys(&gone[i].Party) {
+			shows[key] = &gone[i]
+		}
+	}
 	s.contacts.mu.Lock()
 	s.contacts.shown, s.contacts.shownGeneration = shows, job.generation
 	s.contacts.mu.Unlock()
@@ -882,10 +890,25 @@ func (s *Session) overtaken(job *contactJob) bool {
 	if savedNameOf(row.FirstName, row.FullName) == said {
 		return false
 	}
+	return s.movedPast(job, savedNameOf(row.FirstName, row.FullName), s.stillTheirs(job))
+}
+
+// stillTheirs is whether the row a change was filed under still belongs to the person it
+// named: the address it arrived on still pairs with them, and their LID, when they have
+// one, has not since been seen with another number.
+func (s *Session) stillTheirs(job *contactJob) bool {
+	party := &job.update.Party
 	looking, finished := s.looking()
+	defer finished()
 	now := s.addresses(looking, job.under)
-	finished()
-	return s.movedPast(job, savedNameOf(row.FirstName, row.FullName), samePerson(&job.update.Party, &now))
+	if !samePerson(party, &now) {
+		return false
+	}
+	if party.LID == "" {
+		return true
+	}
+	byLID := s.addresses(looking, waTypes.NewJID(party.LID, waTypes.HiddenUserServer))
+	return samePerson(party, &byLID)
 }
 
 // movedPast is a change the queue or the last book shows the same person past: a change of
@@ -896,14 +919,16 @@ func (s *Session) overtaken(job *contactJob) bool {
 // The book counts only while the row is still theirs (rowIsTheirs). A book read after a
 // patch wrote a number's new holder into its row, and before the new LID was reported,
 // shows that name under the previous holder: once the number is known to be somebody
-// else's, the entry is about the row, not about this person.
+// else's, the entry is about the row, not about this person. The same holds for a change
+// behind it that names the number alone, which is the next holder's as much as theirs.
 func (s *Session) movedPast(job *contactJob, current string, rowIsTheirs bool) bool {
 	s.contacts.mu.Lock()
 	defer s.contacts.mu.Unlock()
 	party := &job.update.Party
 	for i := 1; i < len(s.contacts.jobs); i++ {
 		later := &s.contacts.jobs[i]
-		if !later.book && samePerson(party, &later.update.Party) {
+		byNumberAlone := party.LID != "" && later.update.Party.LID == ""
+		if !later.book && samePerson(party, &later.update.Party) && (!byNumberAlone || rowIsTheirs) {
 			return true
 		}
 	}
@@ -911,7 +936,15 @@ func (s *Session) movedPast(job *contactJob, current string, rowIsTheirs bool) b
 		return false
 	}
 	for _, key := range partyKeys(party) {
-		if entry, listed := s.contacts.shown[key]; listed && *entry.SavedName == current && samePerson(party, &entry.Party) {
+		entry, listed := s.contacts.shown[key]
+		if !listed {
+			continue
+		}
+		shown := ""
+		if entry.SavedName != nil {
+			shown = *entry.SavedName
+		}
+		if shown == current && samePerson(party, &entry.Party) {
 			return true
 		}
 	}
