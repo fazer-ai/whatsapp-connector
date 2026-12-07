@@ -351,11 +351,21 @@ func TestAnotherAccountsBookDoesNotClearTheLastOnesNames(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	session.aliases.forget()
+	session.mu.Lock()
+	session.phone = next.User // the session now speaks for the next account
+	session.mu.Unlock()
 	emptyRow(t, session, phoneJID("5511999990101"))
 	saveContact(t, session, "5511999990102", "", "Bruno")
 	contacts := fullSync(t, session)
 	if said := entriesFor(contacts, "5511999990101", ""); len(said) != 0 {
 		t.Fatalf("the next account's book said %v about the last one's contact", said)
+	}
+	if said := entriesFor(contacts, "5511999990102", ""); len(said) != 1 || said[0] != "Bruno" {
+		t.Fatalf("the next account's book said %v about its own contact, want Bruno", said)
+	}
+	people, err := session.store.Named(t.Context(), next.User)
+	if err != nil || len(people) != 1 || people[0].Phone != "5511999990102" {
+		t.Fatalf("the next account's record holds %v (%v), want Bruno alone", people, err)
 	}
 }
 
@@ -492,19 +502,47 @@ func TestABookWhoseClearsCannotComeOffTheRecordIsKept(t *testing.T) {
 }
 
 // A book that cannot read whether the device holds the snapshot cannot tell who is gone,
-// and waits for the next connection rather than going out without its clears.
-func TestABookWaitsWhenTheSnapshotsVersionCannotBeRead(t *testing.T) {
+// and clears nobody: the clear waits for a book that can.
+func TestABookThatCannotReadTheSnapshotsVersionClearsNobody(t *testing.T) {
 	t.Parallel()
 
 	session, container := onRecordWithAna(t)
+	saveContact(t, session, "5511999990102", "", "Bruno")
 	snapshotTaken(t, session)
 	// Renamed rather than dropped: under PostgreSQL other tables hold foreign keys to it.
 	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version RENAME TO whatsmeow_app_state_version_gone`); err != nil {
 		t.Fatalf("hide the versions: %v", err)
 	}
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	for _, contact := range contactUpdates(t, session) {
+		if contact["saved_name"] == nil {
+			t.Errorf("a book with no readable snapshot version cleared %v", contact["party"])
+		}
+	}
 	drain(t, session)
-	assertKept(t, session, "the book")
+	if people := onRecord(t, session); !slices.Equal(people, []store.NamedContact{{Phone: "5511999990101"}, {Phone: "5511999990102"}}) {
+		t.Errorf("on record after: %v, want her still there, and Bruno", people)
+	}
+}
+
+// A person on two rows, by the LID alone and by both addresses, as a publish that stopped
+// between its add and its drop leaves them, is in a book that names them by the number:
+// the book names them and clears nobody.
+func TestAPersonOnTwoRowsIsInABookThatNamesEitherRow(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{LID: "201"}, {Phone: "5511999990101", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	saveContact(t, session, "5511999990101", "", "Ana")
+	for _, contact := range fullSync(t, session) {
+		if contact["saved_name"] == nil {
+			t.Errorf("the book cleared %v, who it names", contact["party"])
+		}
+	}
 }
 
 // A name that cannot go on record is not published, and is kept to try again: a name the
@@ -702,35 +740,6 @@ func TestABookClearsANumbersPreviousHolderTheBookDoesNotName(t *testing.T) {
 	}
 }
 
-// The same holds the other way: a LID this account has since seen paired with another
-// number is not cleared under it, and the clear names the person by their number alone.
-func TestABookClearsByTheNumberALIDThatMovedLeftBehind(t *testing.T) {
-	t.Parallel()
-
-	session, _ := newTestSession(t, "5511999990001")
-	drain(t, session)
-	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
-		[]store.NamedContact{{Phone: "5511999990101", LID: "201"}}); err != nil {
-		t.Fatalf("PutNamed: %v", err)
-	}
-	knownPair(t, session, phoneJID("5511999990103"), waTypes.NewJID("201", waTypes.HiddenUserServer))
-	drain(t, session)
-	saveContact(t, session, "5511999990102", "", "Bruno")
-
-	var cleared []map[string]any
-	for _, contact := range fullSync(t, session) {
-		if contact["saved_name"] == nil {
-			cleared = append(cleared, contact)
-		}
-	}
-	if len(cleared) != 1 {
-		t.Fatalf("the book cleared %v, want the person once", cleared)
-	}
-	if party, _ := cleared[0]["party"].(map[string]any); party["phone"] != "5511999990101" || party["lid"] != nil {
-		t.Errorf("the clear names %v, want the person by their number alone", party)
-	}
-}
-
 // Whether the device holds the snapshot is read before the book, so a snapshot that lands
 // while the book is read is never taken for the one the book came from.
 func TestABookAsksForTheSnapshotBeforeReadingTheBook(t *testing.T) {
@@ -750,8 +759,8 @@ func TestABookAsksForTheSnapshotBeforeReadingTheBook(t *testing.T) {
 	contactUpdates(t, session)
 	drain(t, session)
 	version, book := slices.Index(order, "version"), slices.Index(order, "book")
-	if version < 0 || book < 0 || version > book {
-		t.Errorf("the store was read in the order %v, want the snapshot's version before the book", order)
+	if version < 0 || book < 0 || slices.Contains(order[book:], "version") {
+		t.Errorf("the store was read in the order %v, want the snapshot's version before the book, and not after", order)
 	}
 }
 
@@ -895,4 +904,28 @@ func TestABookTheRecordRefusesIsKept(t *testing.T) {
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
 	drain(t, session)
 	assertKept(t, session, "the book")
+}
+
+// A store wrapped around nothing, the way a logout leaves the device it rebuilds.
+type emptyAppState struct{ waStore.AppStateStore }
+
+func (emptyAppState) GetAppStateVersion(context.Context, string) (version uint64, hash [128]byte, err error) {
+	panic("read the app state of a device with no store behind it")
+}
+
+// A logout rebuilds the client with an unpaired device whose stores are wrapped around
+// nothing, so whether the device holds the snapshot is not asked of it: the answer is no,
+// and the connector does not go down asking.
+func TestADeviceWithNoStoreHoldsNoSnapshot(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	session.mu.Lock()
+	session.storeReadable = false
+	session.client.Store.AppState = emptyAppState{}
+	session.mu.Unlock()
+	if session.holdsTheSnapshot() {
+		t.Error("a device with no store behind it holds the snapshot")
+	}
 }

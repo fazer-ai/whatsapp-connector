@@ -118,6 +118,11 @@ type contactJob struct {
 	reportedLID bool
 	// account is the account the job is for, whose record its publish goes on (#440).
 	account string
+	// snapshot is whether, when this book was asked for, the device's contact table held
+	// the phone's snapshot: only such a book says who is gone (#440). Read when the job is
+	// made, because whatsmeow stores the snapshot's version before it writes the contacts,
+	// and a book read in between would take an empty table for the phone's.
+	snapshot bool
 }
 
 // contactQueue holds the contact changes not yet on the stream, in the order WhatsApp
@@ -290,7 +295,10 @@ func (s *Session) addressBookSynced(event *waEvents.AppStateSyncComplete) {
 	if event.Name != appstate.WAPatchCriticalUnblockLow {
 		return
 	}
-	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount()})
+	// The contacts of the snapshot are written by now: whatsmeow sends this after it has
+	// applied every patch the sync fetched.
+	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount(),
+		snapshot: s.holdsTheSnapshot()})
 }
 
 // contactsConnected is the queue's part in a connection coming up: the book on the first
@@ -304,7 +312,8 @@ func (s *Session) contactsConnected() {
 	if !s.contacts.opened && paired {
 		s.contacts.opened = true
 		s.contacts.jobs = append(s.contacts.jobs,
-			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount()})
+			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount(),
+				snapshot: s.holdsTheSnapshot()})
 	}
 	if s.contacts.running {
 		s.contacts.again = true
@@ -413,18 +422,11 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 		}
 		return refused.Load() || s.putNamed(job.account, drop, nil)
 	}
-	// Whether the device holds the phone's snapshot is read before the book, so a snapshot
-	// that lands in between is one the book may already have and is never taken as one it
-	// was read from.
-	synced, ok := s.holdsTheSnapshot()
-	if !ok {
-		return false
-	}
 	book, ok := s.readAddressBook()
 	if !ok {
 		return false
 	}
-	record, gone, departed, ok := s.goneFromBook(job.account, book, synced)
+	record, gone, departed, ok := s.goneFromBook(job.account, book, job.snapshot)
 	if !ok {
 		return false
 	}
@@ -432,6 +434,15 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	for i := range book {
 		for _, key := range partyKeys(&book[i].Party) {
 			shows[key] = &book[i]
+		}
+	}
+	// By address, before the queue is locked: a book that clears thousands, with as many
+	// clears queued behind it, would otherwise compare each with each while the handler
+	// waits to queue the next change (#465).
+	clears := make(map[string][]*protocol.Party, 2*len(departed))
+	for i := range departed {
+		for _, key := range partyKeys(&departed[i]) {
+			clears[key] = append(clears[key], &departed[i])
 		}
 	}
 	// A change queued behind the book that the book shows, with the name the change gave,
@@ -459,7 +470,9 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 			return slices.ContainsFunc(byKey[key], func(later *protocol.Party) bool { return samePerson(party, later) })
 		})
 		// A clear of somebody the book already clears is in it the way a name is.
-		clearedToo := change.update.SavedName == nil && slices.ContainsFunc(departed, func(gone protocol.Party) bool { return samePerson(party, &gone) })
+		clearedToo := change.update.SavedName == nil && slices.ContainsFunc(partyKeys(party), func(key string) bool {
+			return slices.ContainsFunc(clears[key], func(gone *protocol.Party) bool { return samePerson(party, gone) })
+		})
 		if !settledLater && !clearedToo && !inBook(&change.update, shows) {
 			continue
 		}
@@ -540,23 +553,30 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 	}
 	for _, person := range rows {
 		party := partyOf(person)
-		if len(shows.samePeople(&party)) > 0 {
+		// In the book when an entry is them, or is somebody on record as them under another
+		// row: a publish that stopped between its add and its drop leaves a person on two
+		// rows, one by the LID alone and one by both addresses.
+		if slices.ContainsFunc(record.samePeople(&party), func(row store.NamedContact) bool {
+			candidate := partyOf(row)
+			return len(shows.samePeople(&candidate)) > 0
+		}) {
 			continue
 		}
-		// An address is held by somebody else when the book names them under it, or when
-		// what this account has seen since pairs it with another address: a number whose new
-		// holder is not in the book has still changed hands.
+		// Named by the LID when there is one, because a LID is never handed to somebody
+		// else and a number is: a clear that also carried the number would tell the client
+		// it is theirs, when it may belong to a new holder this account has not shown it.
+		// Only an address nobody in the book holds goes out. A row with a number and no
+		// LID never gets here while an entry holds that number: the two do not disagree,
+		// so the entry is them and the check above kept the row.
 		var unambiguous protocol.Party
-		if party.Phone != "" && len(shows.byKey["phone:"+party.Phone]) == 0 &&
-			!s.pairedElsewhere(waTypes.NewJID(party.Phone, waTypes.DefaultUserServer), party.LID) {
+		switch {
+		case party.LID != "" && len(shows.byKey["lid:"+party.LID]) == 0:
+			unambiguous.LID = party.LID
+		case party.LID == "":
 			unambiguous.Phone = party.Phone
 		}
-		if party.LID != "" && len(shows.byKey["lid:"+party.LID]) == 0 &&
-			!s.pairedElsewhere(waTypes.NewJID(party.LID, waTypes.HiddenUserServer), party.Phone) {
-			unambiguous.LID = party.LID
-		}
 		if unambiguous.Phone == "" && unambiguous.LID == "" {
-			// Both addresses are somebody else's in this book, and an entry has to name
+			// The address is somebody else's in this book, and an entry has to name
 			// somebody. It stays on record for a book that can name them.
 			continue
 		}
@@ -568,31 +588,33 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 
 // holdsTheSnapshot reports whether this device holds the phone's snapshot of the address
 // book: a device paired anew, after a repair for one, starts with an empty contact table,
-// and a book read from it before the snapshot lands says nothing about who is gone. The
-// second result is false when that cannot be read.
-func (s *Session) holdsTheSnapshot() (synced, ok bool) {
-	client := s.current()
-	if client == nil || client.Store == nil || client.Store.AppState == nil {
-		return false, true
+// and a book read from it before the snapshot lands says nothing about who is gone. A
+// version that cannot be read is no snapshot, which only puts the clears off to a later
+// book.
+func (s *Session) holdsTheSnapshot() bool {
+	appState, readable := s.appStateStore()
+	if !readable {
+		return false
 	}
 	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
 	defer done()
-	version, _, err := client.Store.AppState.GetAppStateVersion(reading, string(appstate.WAPatchCriticalUnblockLow))
+	version, _, err := appState.GetAppStateVersion(reading, string(appstate.WAPatchCriticalUnblockLow))
 	if err != nil {
 		s.log.Warn().Err(err).Msg("could not read whether the address book has been synced")
-		return false, false
-	}
-	return version > 0, true
-}
-
-// pairedElsewhere reports whether this account has seen jid paired with an address other
-// than other. An empty other has nothing to disagree with.
-func (s *Session) pairedElsewhere(jid waTypes.JID, other string) bool {
-	if other == "" {
 		return false
 	}
-	alt, known := s.aliases.lookup(s, jid)
-	return known && alt.User != other
+	return version > 0
+}
+
+// appStateStore is contactStore for the app state: a logout rebuilds the client with an
+// unpaired device whose stores are wrapped around nothing.
+func (s *Session) appStateStore() (waStore.AppStateStore, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.storeReadable || s.client == nil || s.client.Store == nil || s.client.Store.AppState == nil {
+		return nil, false
+	}
+	return s.client.Store.AppState, true
 }
 
 // pairedAccount is the account the session is paired with, by its number, or "" before a
