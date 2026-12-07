@@ -4380,6 +4380,15 @@ func (s *Session) post(arrived arrival, key string, eventType protocol.EventType
 
 	s.boardMu.Lock()
 	defer s.boardMu.Unlock()
+	// A socket that went away while the state was being named is not the one the board
+	// speaks for any more, and the one that replaced it may have posted for the same key in
+	// the meantime: taking that place would drop both, since the newer marker no longer
+	// matches and the older one is from a socket that is gone.
+	if s.transitions.Load() != generation {
+		s.log.Debug().Str("type", string(eventType)).
+			Msg("dropping presence reported by a connection that went away while it was named")
+		return
+	}
 	s.boardSeq++
 	entry := posted{emission: emission, seq: s.boardSeq, transitions: generation}
 	if life == 0 {

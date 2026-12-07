@@ -12,6 +12,7 @@ import (
 	waEvents "go.mau.fi/whatsmeow/types/events"
 
 	"github.com/fazer-ai/whatsapp-connector/internal/engine"
+	"github.com/fazer-ai/whatsapp-connector/internal/protocol"
 )
 
 // slowContacts is the session's contact store on a test clock: every read of a saved name
@@ -27,8 +28,9 @@ type slowContacts struct {
 
 func (c *slowContacts) GetContact(ctx context.Context, jid waTypes.JID) (waTypes.ContactInfo, error) {
 	c.clock.Add(c.step.Milliseconds())
-	if c.meanwhile != nil {
-		c.meanwhile()
+	if meanwhile := c.meanwhile; meanwhile != nil {
+		c.meanwhile = nil
+		meanwhile()
 	}
 	return c.ContactStore.GetContact(ctx, jid)
 }
@@ -142,28 +144,33 @@ func TestAnAvailabilityIsDatedWhenItArrived(t *testing.T) {
 	}
 }
 
-// A typing indicator belongs to the socket that reported it. One that reconnects while the
-// sender is being named has not reported it, and the state is posted against the socket
-// it came from, so the board can tell that socket is gone.
-func TestATypingIndicatorBelongsToTheSocketItArrivedOn(t *testing.T) {
+// A typing indicator belongs to the socket that reported it. When that socket is replaced
+// while the sender is being named, and the new one reports the same chat in the meantime,
+// the old state does not take the new one's place: the client gets the new socket's.
+func TestAStateFromAReplacedSocketDoesNotDisplaceTheNewOnes(t *testing.T) {
 	t.Parallel()
 
 	session, _ := onATestClock(t, time.Second)
-	reported, _ := session.connection()
 	session.current().Store.Contacts.(*slowContacts).meanwhile = func() {
 		session.setConnected(false)
 		session.setConnected(true)
+		session.chatPresence(&waEvents.ChatPresence{MessageSource: anaTyping, State: waTypes.ChatPresencePaused})
 	}
 	session.chatPresence(&waEvents.ChatPresence{MessageSource: anaTyping, State: waTypes.ChatPresenceComposing})
 
+	current, _ := session.connection()
 	session.boardMu.Lock()
 	defer session.boardMu.Unlock()
 	if len(session.board) != 1 {
-		t.Fatalf("%d presences are on the board, want the typing", len(session.board))
+		t.Fatalf("%d presences are on the board, want the new socket's", len(session.board))
 	}
 	for key := range session.board {
-		if posted := session.board[key].transitions; posted != reported {
-			t.Errorf("the typing is posted against connection %d, want %d, the one it arrived on", posted, reported)
+		if posted := session.board[key].transitions; posted != current {
+			t.Errorf("the board holds a state from connection %d, want %d, the one that replaced it", posted, current)
+		}
+		emission := session.board[key].emission
+		if state := stateOf(t, &emission); state != string(protocol.TypingPaused) {
+			t.Errorf("the board holds %q, want the new socket's paused", state)
 		}
 	}
 }
