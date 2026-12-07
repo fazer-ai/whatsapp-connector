@@ -336,7 +336,7 @@ func TestTheNextOwnerClearsANameThePreviousOneGave(t *testing.T) {
 }
 
 // Pairing another account on the session leaves the last one's names behind: the next
-// account's book has nothing of theirs to clear.
+// account's book has nothing of theirs to clear, and they stay on the last one's record.
 func TestAnotherAccountsBookDoesNotClearTheLastOnesNames(t *testing.T) {
 	t.Parallel()
 
@@ -366,6 +366,10 @@ func TestAnotherAccountsBookDoesNotClearTheLastOnesNames(t *testing.T) {
 	people, err := session.store.Named(t.Context(), next.User)
 	if err != nil || len(people) != 1 || people[0].Phone != "5511999990102" {
 		t.Fatalf("the next account's record holds %v (%v), want Bruno alone", people, err)
+	}
+	last, err := session.store.Named(t.Context(), "5511999990001")
+	if err != nil || !slices.Equal(last, []store.NamedContact{{Phone: "5511999990101"}}) {
+		t.Fatalf("the last account's record holds %v (%v), want Ana still there", last, err)
 	}
 }
 
@@ -1051,5 +1055,73 @@ func TestABookAsksAgainForTheVersionBeforeReadingTheBook(t *testing.T) {
 	version, book := slices.Index(order, "version"), slices.Index(order, "book")
 	if version < 0 || book < 0 || version > book {
 		t.Errorf("the store was read in the order %v, want the version asked again before the book", order)
+	}
+}
+
+// A person on record twice by one LID, under the number they had and the one they have,
+// keeps their name when the book names them by the number they have alone: the row of the
+// old number finds no entry, and a clear of the LID would take back what the book gives.
+func TestALIDOnRecordWithTwoNumbersKeepsItsNameWhenTheBookNamesOne(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{Phone: "5511999990101", LID: "201"}, {Phone: "5511999990105", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	saveContact(t, session, "5511999990105", "", "Ana")
+	contacts := fullSync(t, session)
+	if said := entriesFor(contacts, "", "201"); len(said) != 0 {
+		t.Fatalf("the book said %v about the LID, want nothing", said)
+	}
+	if said := entriesFor(contacts, "5511999990105", ""); len(said) != 1 || said[0] != "Ana" {
+		t.Fatalf("the book said %v about her number, want Ana", said)
+	}
+}
+
+// A record the store cannot read keeps the book for the next connection: a book that went
+// out without it would leave standing every name it should clear.
+func TestABookThatCannotReadTheRecordWaits(t *testing.T) {
+	t.Parallel()
+
+	session, container := onRecordWithAna(t)
+	snapshotTaken(t, session)
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE wac_named_contact RENAME TO wac_named_contact_gone`); err != nil {
+		t.Fatalf("hide the record: %v", err)
+	}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	drain(t, session)
+	assertKept(t, session, "the book")
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE wac_named_contact_gone RENAME TO wac_named_contact`); err != nil {
+		t.Fatalf("bring the record back: %v", err)
+	}
+	if people := onRecord(t, session); !slices.Equal(people, []store.NamedContact{{Phone: "5511999990101"}}) {
+		t.Errorf("on record after: %v, want her still there", people)
+	}
+}
+
+// A clear that settles after the session paired another account went to the last
+// account's client, and the book is done: the next account has nothing to catch up with.
+func TestABookWhoseClearSettlesAfterAnotherAccountIsDone(t *testing.T) {
+	t.Parallel()
+
+	session, _ := onRecordWithAna(t)
+	bookSynced(t, session)
+	emission := next(t, session)
+	if said := entriesFor(decodeContacts(t, emission.Payload), "5511999990101", ""); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the book said %v about the emptied contact, want one null", said)
+	}
+	other := waTypes.JID{User: "5511999990009", Device: 13, Server: waTypes.DefaultUserServer}
+	if err := session.store.Bind(t.Context(), other); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	emission.Settle(nil)
+	drain(t, session)
+	session.contacts.mu.Lock()
+	left := len(session.contacts.jobs)
+	session.contacts.mu.Unlock()
+	if left != 0 {
+		t.Errorf("the book left %d jobs to try again, for a record that is not this account's any more", left)
 	}
 }

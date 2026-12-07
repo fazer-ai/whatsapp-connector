@@ -590,7 +590,12 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 	for i := range book {
 		shows.put(store.NamedContact{Phone: book[i].Party.Phone, LID: book[i].Party.LID})
 	}
-	said := make(map[protocol.Party]bool)
+	// Who is in the book is settled first, row by row, because a person on record twice by
+	// one LID with two numbers can be named under the number they have now and nothing
+	// else: the row of their old number then finds no entry, and a clear of the LID would
+	// take away the name the same batch gives.
+	var leaving []protocol.Party
+	named := make(map[string]bool)
 	for _, person := range rows {
 		party := partyOf(person)
 		// In the book when an entry is them, or is somebody on record as them under another
@@ -605,6 +610,18 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 				return !disagree(&party, &named)
 			})
 		}) {
+			if party.LID != "" {
+				named[party.LID] = true
+			}
+			continue
+		}
+		leaving = append(leaving, party)
+	}
+	said := make(map[protocol.Party]bool)
+	for _, party := range leaving {
+		if party.LID != "" && named[party.LID] {
+			// Still named under another row of theirs. The row stays on record for the
+			// book that no longer names them under either.
 			continue
 		}
 		// Named by the LID when there is one, because a LID is never handed to somebody

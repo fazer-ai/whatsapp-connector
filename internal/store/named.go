@@ -71,8 +71,9 @@ func (c *Container) putNamed(ctx context.Context, sid, account string, drop, add
 	}
 	defer func() { _ = tx.Rollback() }()
 	// The pairing's row is held to the end of the write, so a bind of another account waits
-	// for it and then drops what it wrote (see Bind). SQLite has one connection and runs the
-	// two one after the other already.
+	// for it, and a write that read the previous account either lands before the bind or is
+	// refused after it. SQLite has one connection and runs the two one after the other
+	// already.
 	check := `SELECT account FROM wac_session_device WHERE sid = ?`
 	if c.dialect == dialectPostgres {
 		check += ` FOR UPDATE`

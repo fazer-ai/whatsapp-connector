@@ -500,18 +500,10 @@ func (c *Container) bind(ctx context.Context, sid string, jid types.JID) error {
 		sid, jid.String(), jid.User, time.Now().UnixMilli()); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
-	// And the people another account's client was shown with a name: this account's book
-	// does not have them, and would clear names it never gave. On the account and not the
-	// device, unlike the rows above, and whether or not a mapping is there to compare: the
-	// same account paired again, after a repair that deleted the mapping, still has the
-	// client that was shown them. After the mapping is rewritten, so a write to the record
-	// that read the previous account (and holds its row, see putNamed) has either landed
-	// before this delete or reads the new account and is refused.
-	if _, err := tx.ExecContext(ctx, c.rebind(`
-		DELETE FROM wac_named_contact WHERE sid = ? AND account <> ?`),
-		sid, jid.User); err != nil {
-		return fmt.Errorf("store: bind %s: %w", sid, err)
-	}
+	// The people an account's client was shown with a name stay under that account: reads
+	// and writes of the record are by account, so this account's book never sees them, and
+	// the account paired again later finds what its client was shown and clears a name
+	// emptied in between.
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: bind %s: %w", sid, err)
 	}
@@ -867,10 +859,10 @@ func (c *Container) migrate(ctx context.Context) error {
 		// The account is part of the key and there is no foreign key to the mapping, unlike
 		// the own names above. A credential repair deletes the mapping and binds the same
 		// account again, and the client that was shown these names is still there: a
-		// cascade would forget them for a name emptied in between. What drops them is the
-		// two endings that do mean another client: a forget that ends the session, and a
-		// bind of another account. A row written for an account after it stopped being the
-		// paired one is refused by the write itself.
+		// cascade would forget them for a name emptied in between. A bind of another
+		// account leaves them under theirs, for the account paired again later. What drops
+		// them is a forget that ends the session. A row written for an account after it
+		// stopped being the paired one is refused by the write itself.
 		`CREATE TABLE IF NOT EXISTS wac_named_contact (
 			sid      TEXT   NOT NULL,
 			account  TEXT   NOT NULL,
