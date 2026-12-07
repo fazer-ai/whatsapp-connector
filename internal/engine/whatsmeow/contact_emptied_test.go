@@ -501,9 +501,11 @@ func TestABookWhoseClearsCannotComeOffTheRecordIsKept(t *testing.T) {
 	assertKept(t, session, "the book")
 }
 
-// A book that cannot read whether the device holds the snapshot cannot tell who is gone,
-// and clears nobody: the clear waits for a book that can.
-func TestABookThatCannotReadTheSnapshotsVersionClearsNobody(t *testing.T) {
+// A book that cannot read whether the device holds the snapshot, when it is queued or
+// when its turn comes, cannot tell who is gone. It waits for the next connection rather
+// than going out without its clears: the first connection queues its book once, and a
+// book that left without them would never be asked again.
+func TestABookThatCannotReadTheSnapshotsVersionWaits(t *testing.T) {
 	t.Parallel()
 
 	session, container := onRecordWithAna(t)
@@ -514,14 +516,53 @@ func TestABookThatCannotReadTheSnapshotsVersionClearsNobody(t *testing.T) {
 		t.Fatalf("hide the versions: %v", err)
 	}
 	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	drain(t, session)
+	assertKept(t, session, "the book")
+	if people := onRecord(t, session); !slices.Equal(people, []store.NamedContact{{Phone: "5511999990101"}}) {
+		t.Errorf("on record after: %v, want her still there", people)
+	}
+}
+
+// A version the queue could not read is asked again when the book's turn comes, and a
+// book that gets an answer then goes out with its clears.
+func TestABookAsksAgainForAVersionItCouldNotReadWhenQueued(t *testing.T) {
+	t.Parallel()
+
+	session, container := onRecordWithAna(t)
+	snapshotTaken(t, session)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version RENAME TO whatsmeow_app_state_version_gone`); err != nil {
+		t.Fatalf("hide the versions: %v", err)
+	}
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	if _, err := container.DB().ExecContext(t.Context(), `ALTER TABLE whatsmeow_app_state_version_gone RENAME TO whatsmeow_app_state_version`); err != nil {
+		t.Fatalf("bring the versions back: %v", err)
+	}
+	held.Settle(nil)
+
+	if said := entriesFor(contactUpdates(t, session), "5511999990101", ""); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the book said %v about the emptied contact, want one null", said)
+	}
+}
+
+// Whether the device holds the snapshot is what it held when the book was queued: a
+// version stored while the book waits its turn is the snapshot landing, its contacts not
+// written yet, and the book clears nobody.
+func TestABookQueuedBeforeTheSnapshotClearsNobodyWhenItRunsAfter(t *testing.T) {
+	t.Parallel()
+
+	session, _ := onRecordWithAna(t)
+	renameOnThePhone(t, session, "5511999990103", "Carla")
+	held := next(t, session)
+	session.handle(&waEvents.AppStateSyncComplete{Name: appstate.WAPatchCriticalUnblockLow})
+	snapshotTaken(t, session) // while the book waits
+	held.Settle(nil)
+
 	for _, contact := range contactUpdates(t, session) {
 		if contact["saved_name"] == nil {
-			t.Errorf("a book with no readable snapshot version cleared %v", contact["party"])
+			t.Errorf("a book queued before the snapshot cleared %v", contact["party"])
 		}
-	}
-	drain(t, session)
-	if people := onRecord(t, session); !slices.Equal(people, []store.NamedContact{{Phone: "5511999990101"}, {Phone: "5511999990102"}}) {
-		t.Errorf("on record after: %v, want her still there, and Bruno", people)
 	}
 }
 
@@ -925,7 +966,53 @@ func TestADeviceWithNoStoreHoldsNoSnapshot(t *testing.T) {
 	session.storeReadable = false
 	session.client.Store.AppState = emptyAppState{}
 	session.mu.Unlock()
-	if session.holdsTheSnapshot() {
+	if session.snapshotNow() != snapshotAbsent {
 		t.Error("a device with no store behind it holds the snapshot")
+	}
+}
+
+// A person on record by the number alone and by the number with their LID, the number
+// since handed to somebody the book names with another LID. The row by the number alone
+// matches the new holder, and it does not make the previous holder's row theirs: the
+// previous holder is cleared by their LID.
+func TestARowByTheNumberAloneDoesNotKeepTheNumbersPreviousHolder(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{Phone: "5511999990101"}, {Phone: "5511999990101", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	looking, done := session.looking()
+	session.aliases.observe(looking, phoneJID("5511999990101"), waTypes.NewJID("202", waTypes.HiddenUserServer))
+	done()
+	saveContact(t, session, "5511999990101", "", "Bia")
+	if said := entriesFor(fullSync(t, session), "", "201"); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the book said %v about the previous holder, want one null by their LID", said)
+	}
+}
+
+// One LID on record with two numbers, rows that never merge. The book that no longer has
+// them clears the LID once, and both rows come off the record, so the next book does not
+// clear them again.
+func TestALIDOnRecordWithTwoNumbersIsClearedOnceAndForAll(t *testing.T) {
+	t.Parallel()
+
+	session, _ := newTestSession(t, "5511999990001")
+	drain(t, session)
+	if err := session.store.PutNamed(t.Context(), session.pairedAccount(), nil,
+		[]store.NamedContact{{Phone: "5511999990101", LID: "201"}, {Phone: "5511999990105", LID: "201"}}); err != nil {
+		t.Fatalf("PutNamed: %v", err)
+	}
+	saveContact(t, session, "5511999990102", "", "Bruno")
+	if said := entriesFor(fullSync(t, session), "", "201"); len(said) != 1 || said[0] != "" {
+		t.Fatalf("the book said %v about the LID, want one null", said)
+	}
+	if people := onRecord(t, session); slices.ContainsFunc(people, func(p store.NamedContact) bool { return p.LID == "201" }) {
+		t.Fatalf("on record after the clear: %v, want neither row of the LID", people)
+	}
+	if said := entriesFor(fullSync(t, session), "", "201"); len(said) != 0 {
+		t.Fatalf("the next book said %v about the LID, want nothing", said)
 	}
 }

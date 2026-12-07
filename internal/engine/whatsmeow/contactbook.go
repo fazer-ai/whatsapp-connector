@@ -121,9 +121,18 @@ type contactJob struct {
 	// snapshot is whether, when this book was asked for, the device's contact table held
 	// the phone's snapshot: only such a book says who is gone (#440). Read when the job is
 	// made, because whatsmeow stores the snapshot's version before it writes the contacts,
-	// and a book read in between would take an empty table for the phone's.
-	snapshot bool
+	// and a book read in between would take an empty table for the phone's. A read that
+	// failed leaves it unknown, and the worker asks again when the book's turn comes.
+	snapshot snapshotState
 }
+
+type snapshotState uint8
+
+const (
+	snapshotUnknown snapshotState = iota
+	snapshotAbsent
+	snapshotHeld
+)
 
 // contactQueue holds the contact changes not yet on the stream, in the order WhatsApp
 // reported them.
@@ -298,7 +307,7 @@ func (s *Session) addressBookSynced(event *waEvents.AppStateSyncComplete) {
 	// The contacts of the snapshot are written by now: whatsmeow sends this after it has
 	// applied every patch the sync fetched.
 	s.queueContacts(&contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount(),
-		snapshot: s.holdsTheSnapshot()})
+		snapshot: s.snapshotNow()})
 }
 
 // contactsConnected is the queue's part in a connection coming up: the book on the first
@@ -309,11 +318,19 @@ func (s *Session) contactsConnected() {
 	// is the first one with an account.
 	_, paired := s.contactStore()
 	s.contacts.mu.Lock()
-	if !s.contacts.opened && paired {
-		s.contacts.opened = true
+	first := !s.contacts.opened && paired
+	s.contacts.opened = s.contacts.opened || paired
+	s.contacts.mu.Unlock()
+	// Read outside the queue's lock, which the dispatch takes to queue every change.
+	var snapshot snapshotState
+	if first {
+		snapshot = s.snapshotNow()
+	}
+	s.contacts.mu.Lock()
+	if first {
 		s.contacts.jobs = append(s.contacts.jobs,
 			contactJob{generation: s.aliases.learning(), learned: s.learned(), book: true, account: s.pairedAccount(),
-				snapshot: s.holdsTheSnapshot()})
+				snapshot: snapshot})
 	}
 	if s.contacts.running {
 		s.contacts.again = true
@@ -426,7 +443,15 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 	if !ok {
 		return false
 	}
-	record, gone, departed, ok := s.goneFromBook(job.account, book, job.snapshot)
+	snapshot := job.snapshot
+	if snapshot == snapshotUnknown {
+		// Asked when the book was queued and not answered: the clears wait for an answer,
+		// and the book for the next connection when there is none now.
+		if snapshot = s.snapshotNow(); snapshot == snapshotUnknown {
+			return false
+		}
+	}
+	record, gone, departed, ok := s.goneFromBook(job.account, book, snapshot == snapshotHeld)
 	if !ok {
 		return false
 	}
@@ -513,6 +538,18 @@ func (s *Session) publishContactJob(job *contactJob) bool {
 			return false
 		}
 	}
+	// The rows the clears were for come off as they are, whether or not the record could
+	// match a clear to them: two rows of one LID with two numbers disagree, and a clear by
+	// the LID alone takes neither off by matching.
+	if len(departed) > 0 && !refused.Load() {
+		rows := make([]store.NamedContact, len(departed))
+		for i := range departed {
+			rows[i] = store.NamedContact{Phone: departed[i].Phone, LID: departed[i].LID}
+		}
+		if !s.putNamed(job.account, rows, nil) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -558,7 +595,12 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 		// rows, one by the LID alone and one by both addresses.
 		if slices.ContainsFunc(record.samePeople(&party), func(row store.NamedContact) bool {
 			candidate := partyOf(row)
-			return len(shows.samePeople(&candidate)) > 0
+			// The entry cannot contradict them either, not only the row in between: a row
+			// by the number alone matches the number's next holder as well.
+			return slices.ContainsFunc(shows.samePeople(&candidate), func(entry store.NamedContact) bool {
+				named := partyOf(entry)
+				return !disagree(&party, &named)
+			})
 		}) {
 			continue
 		}
@@ -581,29 +623,35 @@ func (s *Session) goneFromBook(account string, book []contactUpdate, synced bool
 			continue
 		}
 		departed = append(departed, party)
-		gone = append(gone, contactUpdate{Party: unambiguous})
+		// One person can be on record twice by one LID with two numbers, rows that never
+		// merge: one clear says it for both.
+		if !slices.ContainsFunc(gone, func(said contactUpdate) bool { return said.Party == unambiguous }) {
+			gone = append(gone, contactUpdate{Party: unambiguous})
+		}
 	}
 	return record, gone, departed, true
 }
 
-// holdsTheSnapshot reports whether this device holds the phone's snapshot of the address
-// book: a device paired anew, after a repair for one, starts with an empty contact table,
-// and a book read from it before the snapshot lands says nothing about who is gone. A
-// version that cannot be read is no snapshot, which only puts the clears off to a later
-// book.
-func (s *Session) holdsTheSnapshot() bool {
+// snapshotNow reports whether this device holds the phone's snapshot of the address book:
+// a device paired anew, after a repair for one, starts with an empty contact table, and a
+// book read from it before the snapshot lands says nothing about who is gone. A device
+// with no store behind it holds none. A version that cannot be read is unknown.
+func (s *Session) snapshotNow() snapshotState {
 	appState, readable := s.appStateStore()
 	if !readable {
-		return false
+		return snapshotAbsent
 	}
 	reading, done := context.WithTimeout(s.ctx, s.storeLimit)
 	defer done()
 	version, _, err := appState.GetAppStateVersion(reading, string(appstate.WAPatchCriticalUnblockLow))
 	if err != nil {
 		s.log.Warn().Err(err).Msg("could not read whether the address book has been synced")
-		return false
+		return snapshotUnknown
 	}
-	return version > 0
+	if version > 0 {
+		return snapshotHeld
+	}
+	return snapshotAbsent
 }
 
 // appStateStore is contactStore for the app state: a logout rebuilds the client with an
@@ -884,6 +932,13 @@ func inBook(update *contactUpdate, shows map[string]*contactUpdate) bool {
 	return false
 }
 
+// disagree is two parties that name different people under one namespace: two numbers,
+// or two LIDs.
+func disagree(a, b *protocol.Party) bool {
+	differ := func(x, y string) bool { return x != "" && y != "" && x != y }
+	return differ(a.Phone, b.Phone) || differ(a.LID, b.LID)
+}
+
 // samePerson is two parties that share an address and do not disagree on the other. A
 // number handed to somebody else, or a LID seen with a number that is not this one, is two
 // people, and one's change says nothing about the other.
@@ -893,8 +948,7 @@ func samePerson(a, b *protocol.Party) bool {
 	if !samePhone && !sameLID {
 		return false
 	}
-	differ := func(x, y string) bool { return x != "" && y != "" && x != y }
-	return !differ(a.Phone, b.Phone) && !differ(a.LID, b.LID)
+	return !disagree(a, b)
 }
 
 // overtaken is a change whose own row in the store holds another name by the time it is
