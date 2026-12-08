@@ -1,0 +1,26 @@
+name: whatsmeow upstream
+
+# Opens (or updates) the issue "o whatsmeow andou" when the whatsmeow pin of main or of
+# the latest release falls 21 days or more behind tulir/whatsmeow main. Dependabot does
+# not bump whatsmeow (a pseudo-version, no tags), see .github/scripts/whatsmeow-watch.sh.
+# Not a gate: it runs on a schedule, never on a change.
+on:
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    name: Watch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the pins with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/whatsmeow-watch.sh
