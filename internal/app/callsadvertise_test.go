@@ -32,6 +32,8 @@ func TestTheRegistrySaysWhetherAnInstanceOpenedTheCallSocket(t *testing.T) {
 				"WAC_DATABASE_URL":    "sqlite:" + filepath.Join(t.TempDir(), "wa.db"),
 				"WAC_CALLS_UDP_PORT":  "",
 				"WAC_CALLS_PUBLIC_IP": "",
+				// Off the network: the version source is the engine's own tests' to cover.
+				"WAC_WA_VERSION_REFRESH": "0",
 			}
 			if tc.port {
 				env["WAC_CALLS_UDP_PORT"] = strconv.Itoa(freeUDPPort(t))
