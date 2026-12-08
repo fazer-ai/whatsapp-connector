@@ -235,11 +235,19 @@ func (v *versionSource) update(ctx context.Context) {
 		Str("embedded", v.embedded.String()).Msg("dialing with a newer WhatsApp Web version")
 }
 
-// close stops fetching and waits for a fetch in flight to give up.
+// close stops fetching and waits for a fetch in flight to give up. The fetch honours the
+// cancel, and the wait is bounded by the fetch's own timeout all the same, so a request
+// that ignores it cannot hold the engine's close.
 func (v *versionSource) close() {
 	if v.cancel == nil {
 		return
 	}
 	v.cancel()
-	<-v.done
+	timer := time.NewTimer(fetchTimeout)
+	defer timer.Stop()
+	select {
+	case <-v.done:
+	case <-timer.C:
+		v.log.Warn().Msg("a WhatsApp Web version fetch outlived the engine's close")
+	}
 }
