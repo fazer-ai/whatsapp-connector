@@ -1573,7 +1573,10 @@ func newEngine(
 		}
 		// Config refuses a whatsmeow engine with no database url, so devices is set.
 		waEngine, err := meow.New(devices,
-			meow.Options{DeviceName: cfg.DeviceName, Media: blobs, Queueing: queueing}, log)
+			meow.Options{
+				DeviceName: cfg.DeviceName, Media: blobs, Queueing: queueing,
+				Version: meow.VersionOptions{Pinned: cfg.WAVersion, Refresh: cfg.WAVersionRefresh},
+			}, log)
 		if err != nil {
 			if blobs.Calls != nil {
 				_ = blobs.Calls.Close()

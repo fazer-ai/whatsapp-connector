@@ -794,6 +794,10 @@ type Session struct {
 	// queueing is told how long an emission waited for room in the inbox. Nil is
 	// nobody watching, which is every test that is not about this.
 	queueing Queueing
+	// waVersion is the WhatsApp Web version this session dials with, shared by every
+	// session of the engine. Nil dials with whatsmeow's compiled-in one, which is every
+	// test that is not about this.
+	waVersion *versionSource
 }
 
 // pairingRun is one pairing conversation.
@@ -4891,6 +4895,9 @@ func (s *Session) publishPairing(run *pairingRun, item wm.QRChannelItem, publish
 // the replacement's own connect came before the mark -- so a pairing that goes on to
 // succeed is handed over on the strength of an answer about the attempt it replaced.
 func (s *Session) outdatedPairing(run *pairingRun) {
+	// First, and whether or not this attempt is still the current one: the refusal is
+	// about the version, which every attempt of every session dials with.
+	s.waVersion.outdated()
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 
@@ -5491,6 +5498,10 @@ func (s *Session) handle(rawEvent any) bool {
 	case *waEvents.ClientOutdated:
 		s.transition.Lock()
 		defer s.transition.Unlock()
+
+		// Before anything else, so the next connect has the best chance of dialing with a
+		// version WhatsApp still accepts. The fetch runs elsewhere and this never waits.
+		s.waVersion.outdated()
 
 		s.refuseLateConnect()
 		s.markTerminal()

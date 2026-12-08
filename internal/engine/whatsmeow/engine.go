@@ -55,6 +55,9 @@ type Options struct {
 	// Queueing is told what an emission had to wait for. Nil means nobody is watching,
 	// which is what a test that does not care about it passes.
 	Queueing Queueing
+	// Version is how the WhatsApp Web version sessions dial with is chosen. The zero
+	// value is whatsmeow's compiled-in one and no fetching.
+	Version VersionOptions
 }
 
 // Queueing is how the engine reports its own back pressure to whoever is measuring.
@@ -80,6 +83,7 @@ type Engine struct {
 	store    *store.Container
 	media    MediaOptions
 	queueing Queueing
+	version  *versionSource
 	log      zerolog.Logger
 
 	mu       sync.Mutex
@@ -132,10 +136,13 @@ func New(container *store.Container, opts Options, log zerolog.Logger) (*Engine,
 		// and it is already long done.
 		deviceNameOnce.Do(func() { applyDeviceIdentity(waStore.DeviceProps, deviceName) })
 	}
+	version := newVersionSource(opts.Version, log)
+	version.start()
 	return &Engine{
 		store:    container,
 		media:    opts.Media,
 		queueing: opts.Queueing,
+		version:  version,
 		log:      log,
 		sessions: make(map[string]*Session),
 	}, nil
@@ -237,6 +244,8 @@ func (e *Engine) Open(ctx context.Context, sid string) (engine.Session, error) {
 
 	wa := newLibraryLogger(e.log, sid)
 	session := newSession(ctx, sid, newClient(device, wa), scoped, e.media, e.queueing, e.log, wa)
+	// Set before anything can dial: the handshake payload reads it on every connect.
+	session.waVersion = e.version
 	if err := session.standOnWhatWasAsked(ctx); err != nil {
 		_ = session.Close()
 		return nil, fmt.Errorf("whatsmeow: open %s: %w", sid, err)
@@ -308,6 +317,8 @@ func (e *Engine) Close() error {
 	for _, session := range sessions {
 		errs = append(errs, session.Close())
 	}
+	// After the sessions, so none is left dialing with a source that stopped.
+	e.version.close()
 	// After the sessions, which hang up their calls over it.
 	if e.media.Calls != nil {
 		errs = append(errs, e.media.Calls.Close())

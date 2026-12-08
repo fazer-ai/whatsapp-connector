@@ -838,7 +838,8 @@ func (s *Session) askHistory(ctx context.Context, client *wm.Client, request *wa
 }
 
 // payloadWithHistory is the handshake payload this session dials with: whatsmeow's own,
-// with the device properties saying whether the phone should send its whole history.
+// stamped with the WhatsApp Web version the engine follows (see versionSource), with the
+// device properties saying whether the phone should send its whole history.
 //
 // Per session and not in the process-wide properties, because it is each client's choice:
 // a device that asks for the full sync makes the phone upload everything it has, and a
@@ -848,6 +849,7 @@ func (s *Session) askHistory(ctx context.Context, client *wm.Client, request *wa
 func (s *Session) payloadWithHistory(client *wm.Client) func() *waWa6.ClientPayload {
 	return func() *waWa6.ClientPayload {
 		payload := client.Store.GetClientPayload()
+		s.waVersion.stamp(payload)
 		if pairing := payload.GetDevicePairingData(); pairing != nil {
 			props, cloned := proto.Clone(waStore.DeviceProps).(*waCompanionReg.DeviceProps)
 			if !cloned {

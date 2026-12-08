@@ -84,6 +84,12 @@ type Config struct {
 	// CallsPublicIPs are the addresses announced to a browser for that port, for an
 	// instance behind a 1:1 NAT. Empty announces the host's own interface addresses.
 	CallsPublicIPs []string
+	// WAVersion pins the WhatsApp Web version sessions dial with. Zero follows the one
+	// web.whatsapp.com reports, every WAVersionRefresh.
+	WAVersion meow.WAVersion
+	// WAVersionRefresh is how often that version is asked for. Zero dials with the
+	// version compiled into this build and asks nobody.
+	WAVersionRefresh time.Duration
 }
 
 // The engines this build can run.
@@ -194,6 +200,19 @@ func LoadConfig(hostname string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	var waVersion meow.WAVersion
+	if raw := envString("WAC_WA_VERSION", ""); raw != "" {
+		if waVersion, err = meow.ParseVersion(raw); err != nil {
+			return Config{}, fmt.Errorf("app: WAC_WA_VERSION: %w", err)
+		}
+	}
+	waVersionRefresh, err := envDuration("WAC_WA_VERSION_REFRESH", meow.DefaultVersionRefresh)
+	if err != nil {
+		return Config{}, err
+	}
+	if waVersionRefresh < 0 {
+		return Config{}, fmt.Errorf("app: WAC_WA_VERSION_REFRESH must not be negative, got %s", waVersionRefresh)
+	}
 	callsPort, err := envInt("WAC_CALLS_UDP_PORT", 0)
 	if err != nil {
 		return Config{}, err
@@ -232,6 +251,9 @@ func LoadConfig(hostname string) (Config, error) {
 		ClaimMinIdle:    claimMinIdle,
 		CallsUDPPort:    callsPort,
 		CallsPublicIPs:  callsIPs,
+
+		WAVersion:        waVersion,
+		WAVersionRefresh: waVersionRefresh,
 	}
 	if cfg.Instance == "" {
 		return Config{}, fmt.Errorf("app: WAC_INSTANCE is empty and the hostname is unknown")
