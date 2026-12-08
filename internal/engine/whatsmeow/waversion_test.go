@@ -194,46 +194,60 @@ func TestAPinnedVersionIsNeverFetched(t *testing.T) {
 	}
 }
 
-// The source fetches when it starts, and a 405 asks for another fetch unless one ran in the
-// last minute: every session is refused at once, and one fetch answers them all.
-func TestARefusalAsksForAFetchAtMostOnceAMinute(t *testing.T) {
+// The source fetches before start returns, so the first sessions dial with the current
+// version. A 405 inside the minute after a fetch is kept for the end of that minute rather
+// than dropped, and one after it fetches at once.
+func TestARefusalFetchesAtOnceOrAtTheEndOfTheGap(t *testing.T) {
 	t.Parallel()
 
 	embedded := waStore.GetWAVersion()
-	f := newFetches(fetchAnswer{version: embedded}, fetchAnswer{version: above(embedded, 3)})
+	f := newFetches(
+		fetchAnswer{err: errors.New("offline")},  // at start
+		fetchAnswer{version: above(embedded, 3)}, // the deferred refusal
+		fetchAnswer{version: above(embedded, 4)}, // a refusal past the gap
+	)
 	source := newVersionSource(VersionOptions{Refresh: time.Hour, Fetch: f.fetch}, zerolog.Nop())
 	var clock sync.Mutex
 	now := time.Unix(1_000_000, 0)
 	source.now = func() time.Time { clock.Lock(); defer clock.Unlock(); return now }
+	asked := make(chan time.Duration, 1)
+	fire := make(chan time.Time)
+	source.after = func(d time.Duration) <-chan time.Time { asked <- d; return fire }
+
 	source.start()
 	defer source.close()
-	f.wait(t) // the one at start
+	if len(f.calls) != 1 {
+		t.Fatalf("start returned after %d fetches, want the one it waits for", len(f.calls))
+	}
+	f.wait(t)
 
-	// Right after the start: inside the gap, so no fetch.
+	// Inside the gap after the failed fetch: no fetch now, one deferred to the gap's end.
 	source.outdated()
-	// A second kick only gets through once the first was taken, so this is proof the
-	// loop has read and dropped the first.
-	waitTaken(t, source)
+	select {
+	case wait := <-asked:
+		if wait != outdatedGap {
+			t.Fatalf("deferred for %s, want the whole gap %s", wait, outdatedGap)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a refusal inside the gap was neither fetched nor deferred")
+	}
+	if len(f.calls) != 0 {
+		t.Fatal("a refusal inside the gap fetched at once")
+	}
+	clock.Lock()
+	now = now.Add(outdatedGap)
+	clock.Unlock()
+	fire <- now
+	f.wait(t)
+	waitVersion(t, source, above(embedded, 3))
 
+	// Past the gap: at once.
 	clock.Lock()
 	now = now.Add(outdatedGap)
 	clock.Unlock()
 	source.outdated()
 	f.wait(t)
-	waitVersion(t, source, above(embedded, 3))
-}
-
-// waitTaken waits for the loop to take the kick waiting for it.
-func waitTaken(t *testing.T, source *versionSource) {
-	t.Helper()
-	deadline := time.After(5 * time.Second)
-	for len(source.kick) > 0 {
-		select {
-		case <-deadline:
-			t.Fatal("the loop never took the refusal")
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitVersion(t, source, above(embedded, 4))
 }
 
 func waitVersion(t *testing.T, source *versionSource, want WAVersion) {
@@ -298,7 +312,9 @@ func TestAnEngineFollowsTheVersionForItsSessions(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	f.wait(t)
-	waitVersion(t, waEngine.version, newer)
+	if got := waEngine.version.version(); got != newer {
+		t.Fatalf("New returned dialing with %v, want the fetched %v", got, newer)
+	}
 
 	opened, err := waEngine.Open(t.Context(), "sid-1")
 	if err != nil {

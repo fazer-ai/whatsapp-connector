@@ -51,6 +51,9 @@ type VersionOptions struct {
 // the next one back, and the compiled-in version is always there to fall back on.
 const fetchTimeout = 20 * time.Second
 
+// initialFetchTimeout bounds the fetch an engine waits for before it opens a session.
+const initialFetchTimeout = 5 * time.Second
+
 // outdatedGap is the least time between two fetches that a 405 asks for. Every session in
 // the process is refused at once when WhatsApp retires a version, and one fetch answers
 // all of them.
@@ -109,6 +112,7 @@ type versionSource struct {
 	refresh  time.Duration
 	log      zerolog.Logger
 	now      func() time.Time
+	after    func(time.Duration) <-chan time.Time
 
 	kick   chan struct{}
 	cancel context.CancelFunc
@@ -126,6 +130,7 @@ func newVersionSource(opts VersionOptions, log zerolog.Logger) *versionSource {
 		refresh:  opts.Refresh,
 		log:      log.With().Str("sub", "wa_version").Logger(),
 		now:      time.Now,
+		after:    time.After,
 		kick:     make(chan struct{}, 1),
 	}
 	start := v.embedded
@@ -178,11 +183,18 @@ func (v *versionSource) outdated() {
 	}
 }
 
-// start fetches once and then on every tick and every 405, until close.
+// start fetches once before returning, so the first sessions of a restarted instance
+// dial with the current version rather than the compiled-in one, and then on every tick
+// and every 405, until close. The first fetch is bounded by initialFetchTimeout: an
+// instance that cannot reach web.whatsapp.com starts late by that much at most, with the
+// version already known.
 func (v *versionSource) start() {
 	if v.refresh <= 0 {
 		return
 	}
+	first, cancelFirst := context.WithTimeout(context.Background(), initialFetchTimeout)
+	v.update(first)
+	cancelFirst()
 	ctx, cancel := context.WithCancel(context.Background())
 	v.cancel = cancel
 	v.done = make(chan struct{})
@@ -191,22 +203,33 @@ func (v *versionSource) start() {
 
 func (v *versionSource) run(ctx context.Context) {
 	defer close(v.done)
-	v.update(ctx)
 	ticker := time.NewTicker(v.refresh)
 	defer ticker.Stop()
+	// deferred is a 405 that arrived inside the gap after a fetch: it is kept for the end
+	// of the gap rather than dropped, so a refusal right after a failed fetch still gets
+	// one of its own once the gap is over. Nil when nothing waits.
+	var deferred <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			v.update(ctx)
+		case <-deferred:
+			deferred = nil
+			v.update(ctx)
 		case <-v.kick:
-			v.mu.Lock()
-			recent := v.now().Sub(v.lastFetch) < outdatedGap
-			v.mu.Unlock()
-			if !recent {
-				v.update(ctx)
+			if deferred != nil {
+				continue
 			}
+			v.mu.Lock()
+			wait := outdatedGap - v.now().Sub(v.lastFetch)
+			v.mu.Unlock()
+			if wait > 0 {
+				deferred = v.after(wait)
+				continue
+			}
+			v.update(ctx)
 		}
 	}
 }

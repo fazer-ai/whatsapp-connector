@@ -41,6 +41,8 @@ func TestTheFetchHostListIsReadAtStartup(t *testing.T) {
 // pin that is not a version stops the instance rather than dialing with nothing.
 func TestTheWhatsAppWebVersionSettingsAreReadAtStartup(t *testing.T) {
 	t.Setenv("WAC_INSTANCE", "inst-a")
+	t.Setenv("WAC_WA_VERSION", "")
+	t.Setenv("WAC_WA_VERSION_REFRESH", "")
 
 	cfg, err := app.LoadConfig("host")
 	if err != nil {

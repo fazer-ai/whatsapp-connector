@@ -38,7 +38,9 @@ wa_version() {
 
 main_sha=$(gh api "repos/$upstream/commits/main" --jq .sha)
 main_epoch=$(commit_epoch "$main_sha")
-release=$(gh release list --repo "$repo" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
+# The newest version tag, not the newest GitHub Release: publish.yml builds the image on
+# the tag push, so a tag with no Release attached still ships.
+release=$(gh api --paginate "repos/$repo/tags" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
 
 stale=0
 sections=""
@@ -57,8 +59,16 @@ for ref in main "$release"; do
 	sections+=$'\n\n'
 done
 
+existing=$(gh issue list --repo "$repo" --state open --limit 1000 --json number,title \
+	--jq "[.[] | select(.title == \"$title\")][0].number // empty")
+
 if [ "$stale" = 0 ]; then
 	echo "whatsmeow: no pin is $limit_days days behind $upstream main ($main_sha)"
+	# A warning nobody needs any more is closed here rather than left saying the opposite.
+	if [ -n "$existing" ] && [ -z "${DRY_RUN:-}" ]; then
+		gh issue close "$existing" --repo "$repo" \
+			--comment "Os pins de \`main\` e de \`$release\` estão a menos de $limit_days dias do \`main\` do upstream (\`${main_sha:0:12}\`). Fechado pelo workflow."
+	fi
 	exit 0
 fi
 
@@ -73,8 +83,6 @@ if [ -n "${DRY_RUN:-}" ]; then
 	exit 0
 fi
 
-existing=$(gh issue list --repo "$repo" --state open --limit 1000 --json number,title \
-	--jq "[.[] | select(.title == \"$title\")][0].number // empty")
 if [ -z "$existing" ]; then
 	gh issue create --repo "$repo" --title "$title" --body "$body"
 	exit 0

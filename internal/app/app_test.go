@@ -443,6 +443,8 @@ func TestAnInstanceRefusesARedisOlderThanTheFloor(t *testing.T) {
 // at startup is what turns that into a message an operator sees once.
 func TestTheRealEngineRefusesToStartWithoutADatabase(t *testing.T) {
 	t.Setenv("WAC_ENGINE", "whatsmeow")
+	// Off the network: the version source is the engine's own tests' to cover.
+	t.Setenv("WAC_WA_VERSION_REFRESH", "0")
 	t.Setenv("WAC_DATABASE_URL", "")
 
 	if _, err := app.LoadConfig("connector-test"); err == nil {
@@ -1263,6 +1265,8 @@ func TestTheBlobStoreReachesTheEngineAndNotOnlyTheEndpoint(t *testing.T) {
 	t.Setenv("WAC_MEDIA_ROOT", t.TempDir())
 	t.Setenv("WAC_MEDIA_TOKEN", "s3cret")
 	t.Setenv("WAC_ENGINE", "whatsmeow")
+	// Off the network: the version source is the engine's own tests' to cover.
+	t.Setenv("WAC_WA_VERSION_REFRESH", "0")
 	t.Setenv("WAC_DATABASE_URL", "sqlite:"+filepath.Join(t.TempDir(), "wa.db"))
 	// Said rather than derived, because the bind port here is zero: the listener reads
 	// that as any free port, and a blob published under it names one nobody can come
