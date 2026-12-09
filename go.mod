@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/gotranspile/g722 v0.0.0-20240123003956-384a1bb16a19
 	github.com/lib/pq v1.12.3
 	github.com/pion/ice/v4 v4.4.10
