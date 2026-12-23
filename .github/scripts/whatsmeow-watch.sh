@@ -11,8 +11,8 @@
 # arrives with a bump and a release. The latest release is watched as well as main
 # because on that day main had the new pin and no release carried it.
 #
-# The body has no clock in it: it only changes when upstream or a pin does, which is
-# what lets a run with nothing new leave the issue alone.
+# The body has no clock in it: it only changes when upstream, a pin or a published
+# image does, which is what lets a run with nothing new leave the issue alone.
 set -euo pipefail
 
 upstream="tulir/whatsmeow"
@@ -127,4 +127,4 @@ if [ "$(gh issue view "$existing" --repo "$repo" --json body --jq .body)" = "$bo
 	exit 0
 fi
 gh issue edit "$existing" --repo "$repo" --body "$body"
-gh issue comment "$existing" --repo "$repo" --body "O upstream ou um pin andou desde a última atualização deste aviso. \`main\` do upstream em \`${main_sha:0:12}\`."
+gh issue comment "$existing" --repo "$repo" --body "O upstream, um pin ou a publicação de uma imagem mudou desde a última atualização deste aviso. \`main\` do upstream em \`${main_sha:0:12}\`."
