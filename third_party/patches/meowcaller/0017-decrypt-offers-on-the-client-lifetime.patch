@@ -14,9 +14,10 @@ The decryption now runs on wa.BackgroundEventCtx, which whatsmeow already expose
 purpose; a client without one keeps context.Background(), as before.
 
 diff --git a/client.go b/client.go
+index 4da0a5a..7b56ab2 100644
 --- a/client.go
 +++ b/client.go
-@@ -51,6 +51,15 @@ type GroupCallOptions struct {
+@@ -53,6 +53,15 @@ type GroupCallOptions struct {
  // NewClient wraps a connected whatsmeow client and installs the call event handlers.
  // Construct it before the whatsmeow client connects so the low-level <ack>/<call>
  // interception is in place before the receive loop starts.
@@ -33,9 +34,10 @@ diff --git a/client.go b/client.go
  	cfg := resolveConfig(opts)
  	c := &Client{
 diff --git a/engine.go b/engine.go
+index 9a84c8f..2cb8331 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -672,7 +672,11 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+@@ -699,7 +699,11 @@ func (e *engine) onOffer(ev *events.CallOffer) {
  		return
  	}
  

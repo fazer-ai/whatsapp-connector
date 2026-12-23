@@ -1,0 +1,65 @@
+End a placed call when the last device it rang is busy.
+
+Origin: fazer-ai/whatsapp-connector, a consequence of patch 0003.
+
+Why: since 59cb6900 upstream keeps an outgoing call up when a callee device rejects it with
+`busy` or `enc`, because that speaks for one device and the others still ring. Patch 0003
+rings the callee's phone and nothing else, so there are no others: a contact already on
+another call would leave the connector's call ringing at nobody, where the previous pin
+ended it. A device that cannot take the call now leaves the set the offer rang, and the
+call ends as "rejected" once none is left. A reject that comes after one answered still
+ends nothing.
+
+diff --git a/engine.go b/engine.go
+index 63ee47e..d994bbd 100644
+--- a/engine.go
++++ b/engine.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"reflect"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -1330,7 +1331,7 @@ func (e *engine) onReject(ev *events.CallReject) {
+ 	case m.direction == CallDirectionIncoming:
+ 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject on an inbound call; waiting for the caller's terminate")
+ 		return
+-	case reason == rejectReasonBusy || reason == rejectReasonEnc:
++	case (reason == rejectReasonBusy || reason == rejectReasonEnc) && e.stillRinging(ev.CallID, ev.From):
+ 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("per-device reject; other callee devices keep ringing")
+ 		return
+ 	}
+@@ -1338,6 +1339,31 @@ func (e *engine) onReject(ev *events.CallReject) {
+ 	e.finishCall(ev.CallID, "rejected")
+ }
+ 
++// stillRinging takes a device that cannot take the call off the ones an outgoing offer
++// rang, and reports whether the call goes on without it: another device it rang may still
++// answer, or one already has. A sender named in another identity space (a phone-number
++// JID for a LID offer) stands for the only device rung, when there is only one.
++func (e *engine) stillRinging(callID string, from types.JID) bool {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	m := e.calls[callID]
++	if m == nil || len(m.rungDevices) == 0 {
++		return true
++	}
++	if len(m.rungDevices) == 1 {
++		only := m.rungDevices[0]
++		if only.User == from.User && only.Server == from.Server && only.Device != from.Device {
++			return true
++		}
++		m.rungDevices = nil
++		return false
++	}
++	m.rungDevices = slices.DeleteFunc(m.rungDevices, func(dev types.JID) bool {
++		return dev.User == from.User && dev.Server == from.Server && dev.Device == from.Device
++	})
++	return true
++}
++
+ // dismissOtherCalleeDevices tells the callee devices an outgoing offer rang,
+ // except the one that answered or declined, to stop ringing. WhatsApp leaves this
+ // to the caller: one <terminate reason=...> per device, addressed to the device.

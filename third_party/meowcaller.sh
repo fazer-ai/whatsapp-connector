@@ -39,6 +39,11 @@ build() {
 		perl -pi -e 's#github\.com/polymorfa/hypermeow#go.mau.fi/whatsmeow#g' "$f"
 	done
 
+	# The new import path sorts elsewhere, and upstream does not always run gofmt. Done
+	# before the patches, so they are written against what a formatted copy reads like, and
+	# the pre-commit hook takes the result as it is.
+	gofmt -w "$out"
+
 	local p
 	for p in "$patches"/*.patch; do
 		[ -e "$p" ] || continue
@@ -54,6 +59,9 @@ build() {
 	# the push guard of a public repository. What builds is all kept.
 	find "$out" -name '*_test.go' -type f -delete
 	find "$out" -name testdata -type d -prune -exec rm -rf {} +
+	# The end-to-end suite is a module of its own, with nothing but a doc comment and its
+	# go.sum left once the tests are out.
+	rm -rf "$out/e2e"
 }
 
 cmd_sync() {

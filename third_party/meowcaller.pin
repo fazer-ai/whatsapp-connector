@@ -5,6 +5,6 @@
 # COMMIT is a commit of purpshell/meowcaller. PR and PR_HEAD name the upstream pull
 # request whose diff is one of our patches, and the head it was taken at, so the watch
 # notices when that pull request is updated, merged or closed.
-COMMIT=c48c3e2a243c672c942cbf0c941d14161720d540
+COMMIT=59cb69003f2b08f104786cb2d36c94f59e792eaa
 PR=26
 PR_HEAD=3494d987fa8df585697e09c7fb0541eaff81c2c3

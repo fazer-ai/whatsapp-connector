@@ -161,8 +161,11 @@ func BuildActiveGroupPreaccept(
 }
 
 // BuildActiveGroupAccept builds the immediate acceptance of an active-call invite.
-func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID string) (waBinary.Node, error) {
+// A video invite must be accepted with video: the server ends an audio-only
+// join of a video call.
+func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID string, video bool) (waBinary.Node, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/676ebee3eca513b5348fab36cae5c560cc791238/datasheets/voip-group-invite-accept.md#L26-L45
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/5d8f97fe2d73f96d2e042769b432be56b6dc747b/wacore/src/stanza/group_call.rs#L232-L256
 	if callID == "" || callCreator.IsEmpty() || requestID == "" {
 		return waBinary.Node{}, fmt.Errorf("signaling: build active group accept: incomplete identity")
 	}
@@ -171,6 +174,7 @@ func BuildActiveGroupAccept(callID string, callCreator types.JID, requestID stri
 		To:          types.NewJID(callID, "call"),
 		CallCreator: callCreator,
 		AudioRates:  []string{"16000"},
+		Video:       video,
 	})
 	accept.Attrs["id"] = requestID
 	return accept, nil
@@ -194,7 +198,7 @@ func BuildInitialGroupOffer(params InitialGroupOfferParams) (waBinary.Node, erro
 	}
 	children := []waBinary.Node{audioOpus("8000"), audioOpus("16000")}
 	if params.Video {
-		children = append(children, videoOfferNode())
+		children = append(children, groupVideoOfferNode())
 	}
 	children = append(children,
 		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "3"}},
@@ -232,7 +236,7 @@ func BuildGroupInviteOffer(params GroupInviteOfferParams) (waBinary.Node, error)
 	}
 	children := []waBinary.Node{audioOpus("16000")}
 	if params.Video {
-		children = append(children, videoOfferNode())
+		children = append(children, groupVideoOfferNode())
 	}
 	children = append(children,
 		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}},
@@ -493,8 +497,16 @@ func parseGroupRelayEndpoint(node *waBinary.Node) (GroupCallRelayEndpoint, error
 	if endpoint.RelayID, _, err = optionalUint32Attr(attrs, "relay_id"); err != nil {
 		return endpoint, err
 	}
-	if endpoint.TokenID, _, err = optionalUint32Attr(attrs, "token_id"); err != nil {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/wacore/src/stanza/group_call.rs#L745-L751
+	// A cross-region relay names its token xtoken_id instead of token_id.
+	var hasToken bool
+	if endpoint.TokenID, hasToken, err = optionalUint32Attr(attrs, "token_id"); err != nil {
 		return endpoint, err
+	}
+	if !hasToken {
+		if endpoint.TokenID, _, err = optionalUint32Attr(attrs, "xtoken_id"); err != nil {
+			return endpoint, err
+		}
 	}
 	if endpoint.AuthTokenID, _, err = optionalUint32Attr(attrs, "auth_token_id"); err != nil {
 		return endpoint, err

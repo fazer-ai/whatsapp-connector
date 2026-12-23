@@ -7,9 +7,10 @@ Why: onOffer queued the preaccept (patch 0016 moved it onto the ordered write qu
 OnIncomingCall now runs first, and the queued preaccept checks that the call is still known before it is written. A call discarded later than that may already have been preaccepted, as before.
 
 diff --git a/engine.go b/engine.go
+index 2cb8331..63ee47e 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -729,20 +729,26 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+@@ -756,20 +756,26 @@ func (e *engine) onOffer(ev *events.CallOffer) {
  		e.c.log.Info().Str("call_id", ev.CallID).Msg("inbound call advertises video")
  	}
  

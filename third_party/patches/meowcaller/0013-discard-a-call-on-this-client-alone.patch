@@ -7,10 +7,10 @@ Why: the connector's offer gate (patch 0011) decides when an offer arrives wheth
 Discard runs finishCall for the call, which tears down its media and state on this client and fires OnEnd with reason "discarded", and writes nothing.
 
 diff --git a/livecall.go b/livecall.go
-index eef47a1..9347c2f 100644
+index 1411659..c3d048a 100644
 --- a/livecall.go
 +++ b/livecall.go
-@@ -279,6 +279,11 @@ func (c *Call) IsReceivingVideo() bool {
+@@ -284,6 +284,11 @@ func (c *Call) IsReceivingVideo() bool {
  // if the call is not in a ringing state.
  func (c *Call) Answer() error { return c.eng.answer(c) }
  
