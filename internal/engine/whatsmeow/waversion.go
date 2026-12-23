@@ -2,6 +2,7 @@ package whatsmeow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -113,6 +114,8 @@ type versionSource struct {
 	log      zerolog.Logger
 	now      func() time.Time
 	after    func(time.Duration) <-chan time.Time
+	// firstTimeout is initialFetchTimeout, on the struct so a test can run it out.
+	firstTimeout time.Duration
 
 	kick   chan struct{}
 	cancel context.CancelFunc
@@ -125,13 +128,14 @@ type versionSource struct {
 //nolint:gocritic // zerolog.Logger is designed to be copied; every With() returns one by value
 func newVersionSource(opts VersionOptions, log zerolog.Logger) *versionSource {
 	v := &versionSource{
-		embedded: waStore.GetWAVersion(),
-		fetch:    opts.Fetch,
-		refresh:  opts.Refresh,
-		log:      log.With().Str("sub", "wa_version").Logger(),
-		now:      time.Now,
-		after:    time.After,
-		kick:     make(chan struct{}, 1),
+		embedded:     waStore.GetWAVersion(),
+		fetch:        opts.Fetch,
+		refresh:      opts.Refresh,
+		log:          log.With().Str("sub", "wa_version").Logger(),
+		now:          time.Now,
+		after:        time.After,
+		firstTimeout: initialFetchTimeout,
+		kick:         make(chan struct{}, 1),
 	}
 	start := v.embedded
 	switch {
@@ -192,7 +196,7 @@ func (v *versionSource) start() {
 	if v.refresh <= 0 {
 		return
 	}
-	first, cancelFirst := context.WithTimeout(context.Background(), initialFetchTimeout)
+	first, cancelFirst := context.WithTimeout(context.Background(), v.firstTimeout)
 	v.update(first)
 	cancelFirst()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -243,8 +247,11 @@ func (v *versionSource) update(ctx context.Context) {
 	v.mu.Unlock()
 	fetched, err := v.fetch(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
+		// A cancel is the engine closing. A deadline is the first fetch running out of time,
+		// and an instance that starts on the compiled-in version has to leave a trace.
+		if !errors.Is(ctx.Err(), context.Canceled) {
 			v.log.Warn().Err(err).Str("version", v.version().String()).
+				Str("embedded", v.embedded.String()).
 				Msg("could not fetch the current WhatsApp Web version; dialing with the one already known")
 		}
 		return
