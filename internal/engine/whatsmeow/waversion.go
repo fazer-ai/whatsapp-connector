@@ -142,7 +142,7 @@ func newVersionSource(opts VersionOptions, log zerolog.Logger) *versionSource {
 	case !opts.Pinned.IsZero():
 		start = opts.Pinned
 		v.refresh = 0
-		v.log.Warn().Str("version", start.String()).Str("embedded", v.embedded.String()).
+		v.log.Warn().Str("wa_version", start.String()).Str("embedded", v.embedded.String()).
 			Msg("WhatsApp Web version pinned by WAC_WA_VERSION; not following WhatsApp")
 	case v.refresh > 0 && v.fetch == nil:
 		v.fetch = FetchLatestVersion
@@ -250,7 +250,7 @@ func (v *versionSource) update(ctx context.Context) {
 		// A cancel is the engine closing. A deadline is the first fetch running out of time,
 		// and an instance that starts on the compiled-in version has to leave a trace.
 		if !errors.Is(ctx.Err(), context.Canceled) {
-			v.log.Warn().Err(err).Str("version", v.version().String()).
+			v.log.Warn().Err(err).Str("wa_version", v.version().String()).
 				Str("embedded", v.embedded.String()).
 				Msg("could not fetch the current WhatsApp Web version; dialing with the one already known")
 		}
@@ -261,7 +261,7 @@ func (v *versionSource) update(ctx context.Context) {
 		return
 	}
 	v.current.Store(&fetched)
-	v.log.Info().Str("version", fetched.String()).Str("previous", current.String()).
+	v.log.Info().Str("wa_version", fetched.String()).Str("previous", current.String()).
 		Str("embedded", v.embedded.String()).Msg("dialing with a newer WhatsApp Web version")
 }
 

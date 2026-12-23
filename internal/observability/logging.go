@@ -15,8 +15,12 @@ import (
 // Whole tokens rather than a digit run inside one, which is what keeps a session id
 // (`2f1c6f0e-0000-4000-8000-000000000001`) intact: its last group is twelve digits and
 // a run-based rule masks it, taking with it the one field every line is read for.
+//
+// A WhatsApp Web version (`2.3000.1057788672`) is read as one token for the same reason:
+// its build number is as long as a phone number, and masked it cannot be compared with the
+// version WhatsApp refuses.
 var (
-	tokenPattern = regexp.MustCompile(`[\w+-]+`)
+	tokenPattern = regexp.MustCompile(`\d\.\d{4}\.\d{8,15}|[\w+-]+`)
 	phoneShaped  = regexp.MustCompile(`^\+?\d{8,15}$`)
 	redacted     = []byte("[redacted]")
 )

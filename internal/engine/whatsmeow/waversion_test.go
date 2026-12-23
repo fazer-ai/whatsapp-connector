@@ -266,7 +266,10 @@ func TestAStartThatRunsOutOfTimeSaysWhichVersionItDialsWith(t *testing.T) {
 	source.start()
 	source.close()
 
-	var line struct{ Level, Version, Embedded, Error string }
+	var line struct {
+		Level, Embedded, Error string
+		Version                string `json:"wa_version"`
+	}
 	if err := json.Unmarshal(out.Bytes(), &line); err != nil {
 		t.Fatalf("start logged %q, want one line: %v", out.String(), err)
 	}
