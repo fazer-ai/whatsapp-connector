@@ -7,6 +7,7 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -258,6 +259,35 @@ func (w *callWire) said(callID string) []string {
 	return tags
 }
 
+// heldLog stops the client on its way to writing the first stanza that holds a text, which
+// whatsmeow logs right before the write.
+type heldLog struct {
+	waLog.Logger
+	text             string
+	once             sync.Once
+	writing, release chan struct{}
+}
+
+func (l *heldLog) Debugf(format string, args ...any) {
+	if strings.Contains(fmt.Sprintf(format, args...), l.text) {
+		l.once.Do(func() {
+			close(l.writing)
+			<-l.release
+		})
+	}
+}
+
+// holdsBack stops the first write of a stanza holding text until release is called, and
+// closes writing once the client is there.
+func (w *callWire) holdsBack(text string) (writing <-chan struct{}, release func()) {
+	log := &heldLog{Logger: waLog.Noop, text: text, writing: make(chan struct{}), release: make(chan struct{})}
+	field := reflect.ValueOf(w.client).Elem().FieldByName("sendLog")
+	*(*waLog.Logger)(unsafe.Pointer(field.UnsafeAddr())) = log
+	release = sync.OnceFunc(func() { close(log.release) })
+	w.t.Cleanup(release)
+	return log.writing, release
+}
+
 // settled returns once the client dispatched everything delivered before it and wrote what
 // that made it write: whatsmeow acks a stanza after handling it, and the acks of a call's
 // stanzas follow the queued writes of the ones before only by chance, so the write queue is
@@ -269,17 +299,11 @@ func (w *callWire) settled() {
 		Attrs:   waBinary.Attrs{"id": marker, "from": theContact, "t": "1755440000"},
 		Content: []waBinary.Node{{Tag: "user_action", Attrs: waBinary.Attrs{"call-id": marker, "call-creator": theContact}}},
 	})
-	w.acked(marker)
-}
-
-// acked returns once the client acked the stanza of that id.
-func (w *callWire) acked(id string) {
-	w.t.Helper()
 	eventually(w.t, "the client works through what it was sent", func() bool {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		for i := range w.sent {
-			if w.sent[i].Tag == "ack" && w.sent[i].AttrGetter().OptionalString("id") == id {
+			if w.sent[i].Tag == "ack" && w.sent[i].AttrGetter().OptionalString("id") == marker {
 				return true
 			}
 		}
@@ -509,11 +533,19 @@ func TestAnsweringAReceivedCall(t *testing.T) {
 	t.Parallel()
 	contact := wiredClient(t, "5541999990000", theContact)
 	line := wiredClient(t, "5511999990001", theLine)
+	writing, release := line.holdsBack("<preaccept")
 	line.received(t, "CALLIN1", contact, nil)
 	call := line.rings(t)
-	// The preaccept is queued when the callback returns, and whatsmeow acks the offer after.
-	line.acked("offer-CALLIN1")
-	if err := call.Answer(); err != nil {
+	<-writing
+	answered := make(chan error, 1)
+	go func() { answered <- call.Answer() }()
+	select {
+	case err := <-answered:
+		t.Fatalf("the answer went out ahead of the preaccept (%v)", err)
+	case <-time.After(10 * testwait.Poll):
+	}
+	release()
+	if err := <-answered; err != nil {
 		t.Fatalf("answer: %v", err)
 	}
 	line.settled()
@@ -526,6 +558,9 @@ func TestAnsweringAReceivedCall(t *testing.T) {
 
 	ownPhone := waTypes.NewJID(theLine.User, waTypes.HiddenUserServer)
 	line.deliver(about(ownPhone, "reject", "CALLIN1", theContact, nil))
+	line.stillUp(t, call)
+
+	line.deliver(about(theContact, "reject", "CALLIN1", theContact, nil))
 	line.stillUp(t, call)
 
 	line.deliver(about(theContact, "terminate", "CALLIN1", theContact, waBinary.Attrs{"reason": "timeout"}))
