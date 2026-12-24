@@ -9,7 +9,7 @@ the contact already answered it closed the line on this side alone: the contact 
 <terminate>. It is now logged and ignored in both directions.
 
 diff --git a/engine.go b/engine.go
-index d994bbd..a4a34a7 100644
+index d994bbd..3fa0b0c 100644
 --- a/engine.go
 +++ b/engine.go
 @@ -1328,6 +1328,11 @@ func (e *engine) onReject(ev *events.CallReject) {
@@ -24,7 +24,7 @@ index d994bbd..a4a34a7 100644
  	case m.direction == CallDirectionIncoming:
  		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject on an inbound call; waiting for the caller's terminate")
  		return
-@@ -1339,6 +1344,19 @@ func (e *engine) onReject(ev *events.CallReject) {
+@@ -1339,6 +1344,26 @@ func (e *engine) onReject(ev *events.CallReject) {
  	e.finishCall(ev.CallID, "rejected")
  }
  
@@ -33,8 +33,15 @@ index d994bbd..a4a34a7 100644
 +	if e.c.wa == nil || e.c.wa.Store == nil || jid.User == "" {
 +		return false
 +	}
++	server := jid.Server
++	switch server { // the hosted device of a coexistence number
++	case types.HostedLIDServer:
++		server = types.HiddenUserServer
++	case types.HostedServer:
++		server = types.DefaultUserServer
++	}
 +	for _, self := range []types.JID{e.c.wa.Store.GetLID(), e.c.wa.Store.GetJID()} {
-+		if self.User == jid.User && self.Server == jid.Server {
++		if self.User == jid.User && self.Server == server {
 +			return true
 +		}
 +	}

@@ -420,6 +420,8 @@ func TestWhatEndsAPlacedCall(t *testing.T) {
 	web.Device = 9
 	ownPhone := waTypes.NewJID(theLine.User, waTypes.HiddenUserServer)
 	ownNumber := waTypes.NewJID("5511999990001", waTypes.DefaultUserServer)
+	ownHosted := waTypes.JID{User: theLine.User, Device: 99, Server: waTypes.HostedLIDServer}
+	ownHostedNumber := waTypes.JID{User: "5511999990001", Device: 99, Server: waTypes.HostedServer}
 	refusal := func(from waTypes.JID, reason string) func(string) waBinary.Node {
 		return func(id string) waBinary.Node {
 			extra := waBinary.Attrs{}
@@ -444,6 +446,8 @@ func TestWhatEndsAPlacedCall(t *testing.T) {
 		"another device of this account declines":                 {refusal(ownPhone, ""), ""},
 		"another device of this account is on another call":       {refusal(ownPhone, "busy"), ""},
 		"a device of this account, named by its number, declines": {refusal(ownNumber, ""), ""},
+		"the hosted device of this account declines":              {refusal(ownHosted, ""), ""},
+		"the hosted device, named by its number, declines":        {refusal(ownHostedNumber, ""), ""},
 		"the server refuses the offer": {
 			func(id string) waBinary.Node { return errorAck(id, "offer", "403") }, "server:403",
 		},

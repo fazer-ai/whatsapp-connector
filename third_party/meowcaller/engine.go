@@ -1349,8 +1349,15 @@ func (e *engine) isOwnAccount(jid types.JID) bool {
 	if e.c.wa == nil || e.c.wa.Store == nil || jid.User == "" {
 		return false
 	}
+	server := jid.Server
+	switch server { // the hosted device of a coexistence number
+	case types.HostedLIDServer:
+		server = types.HiddenUserServer
+	case types.HostedServer:
+		server = types.DefaultUserServer
+	}
 	for _, self := range []types.JID{e.c.wa.Store.GetLID(), e.c.wa.Store.GetJID()} {
-		if self.User == jid.User && self.Server == jid.Server {
+		if self.User == jid.User && self.Server == server {
 			return true
 		}
 	}
