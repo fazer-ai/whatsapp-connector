@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opens (or updates) the issue "o whatsmeow andou" when the whatsmeow pin of main, or of
-# the latest release, is LIMIT_DAYS or more behind tulir/whatsmeow main.
+# the latest published release, is LIMIT_DAYS or more behind tulir/whatsmeow main.
 #
 # Dependabot never proposes this bump: whatsmeow has no tags, so go.mod carries a
 # pseudo-version, and Dependabot does not move one pseudo-version to a newer one. From
@@ -11,12 +11,13 @@
 # arrives with a bump and a release. The latest release is watched as well as main
 # because on that day main had the new pin and no release carried it.
 #
-# The body has no clock in it: it only changes when upstream or a pin does, which is
-# what lets a run with nothing new leave the issue alone.
+# The body has no clock in it: it only changes when upstream, a pin or a published
+# image does, which is what lets a run with nothing new leave the issue alone.
 set -euo pipefail
 
 upstream="tulir/whatsmeow"
 title="o whatsmeow andou"
+marker="<!-- whatsmeow-upstream-watch -->"
 limit_days=${LIMIT_DAYS:-21}
 repo=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
 
@@ -38,14 +39,46 @@ wa_version() {
 
 main_sha=$(gh api "repos/$upstream/commits/main" --jq .sha)
 main_epoch=$(commit_epoch "$main_sha")
-# The newest version tag, not the newest GitHub Release: publish.yml builds the image on
-# the tag push, so a tag with no Release attached still ships.
-release=$(gh api --paginate "repos/$repo/tags" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+
+# The newest version tag with an image, not the newest GitHub Release: publish.yml builds
+# the image on the tag push, so a tag with no Release attached still ships, and a tag whose
+# build failed never reached an instance. Only a 404 means there is no image. Any other
+# answer ends the run before an issue is touched, because a registry that is down says
+# nothing about what was published.
+tags=$(gh api --paginate "repos/$repo/tags" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV)
+token=$(curl -sSf --retry 3 --max-time 30 "https://ghcr.io/token?scope=repository:$repo:pull" | jq -er .token)
+release=""
+unpublished=""
+for tag in $tags; do
+	status=$(curl -sSI --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' \
+		-H "Authorization: Bearer $token" \
+		-H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+		"https://ghcr.io/v2/$repo/manifests/${tag#v}")
+	case "$status" in
+	200)
+		release=$tag
+		break
+		;;
+	404) unpublished+="${unpublished:+, }\`$tag\`" ;;
+	*)
+		echo "::error::ghcr.io answered $status for the image of $tag"
+		exit 1
+		;;
+	esac
+done
+if [ -z "$release" ]; then
+	echo "::error::no version tag of $repo has an image on ghcr.io"
+	exit 1
+fi
+missing=""
+if [ -n "$unpublished" ]; then
+	echo "::warning::version tags newer than $release with no image on ghcr.io: $unpublished"
+	missing="Tags mais novas que \`$release\` sem imagem publicada em \`ghcr.io/$repo\`: $unpublished. Elas não chegaram a nenhuma instância, então a comparação usa a \`$release\`."$'\n\n'
+fi
 
 stale=0
 sections=""
 for ref in main "$release"; do
-	[ -n "$ref" ] || continue
 	pin=$(pin_at "$ref")
 	lag=$(((main_epoch - $(commit_epoch "$pin")) / 86400))
 	if [ "$lag" -ge "$limit_days" ]; then
@@ -59,8 +92,10 @@ for ref in main "$release"; do
 	sections+=$'\n\n'
 done
 
-existing=$(gh issue list --repo "$repo" --state open --limit 1000 --json number,title \
-	--jq "[.[] | select(.title == \"$title\")][0].number // empty")
+# By the marker the body opens with, so a renamed issue is still this one. The title is
+# what is left when somebody rewrote the body.
+existing=$(gh issue list --repo "$repo" --state open --limit 1000 --json number,title,body \
+	--jq "(map(select(.body | startswith(\"$marker\"))) + map(select(.title == \"$title\")))[0].number // empty")
 
 if [ "$stale" = 0 ]; then
 	echo "whatsmeow: no pin is $limit_days days behind $upstream main ($main_sha)"
@@ -72,10 +107,10 @@ if [ "$stale" = 0 ]; then
 	exit 0
 fi
 
-body="<!-- whatsmeow-upstream-watch -->
+body="$marker
 O pin do whatsmeow está $limit_days dias ou mais atrás do \`main\` do $upstream (\`${main_sha:0:12}\` de $(commit_day "$main_sha"), que se apresenta como \`$(wa_version "$main_sha")\`). Este aviso é aberto pelo workflow semanal \`whatsmeow-upstream\` e atualizado enquanto a diferença existir. O Dependabot não faz esse bump, porque o whatsmeow não tem tags.
 
-$sections
+$missing$sections
 Para atualizar: \`go get go.mau.fi/whatsmeow@main && go mod tidy\`, rode \`make check\`, leia o que \`internal/engine/whatsmeow/upstream_test.go\` acusar e corte uma release para o pin chegar às instâncias."
 
 if [ -n "${DRY_RUN:-}" ]; then
@@ -92,4 +127,4 @@ if [ "$(gh issue view "$existing" --repo "$repo" --json body --jq .body)" = "$bo
 	exit 0
 fi
 gh issue edit "$existing" --repo "$repo" --body "$body"
-gh issue comment "$existing" --repo "$repo" --body "O upstream ou um pin andou desde a última atualização deste aviso. \`main\` do upstream em \`${main_sha:0:12}\`."
+gh issue comment "$existing" --repo "$repo" --body "O upstream, um pin ou a publicação de uma imagem mudou desde a última atualização deste aviso. \`main\` do upstream em \`${main_sha:0:12}\`."

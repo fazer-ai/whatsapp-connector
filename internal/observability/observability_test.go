@@ -42,6 +42,27 @@ func TestLoggerKeepsTheSessionID(t *testing.T) {
 	}
 }
 
+// A WhatsApp Web version ends in a build number as long as a phone number, and it is what
+// a refused version is diagnosed by. Only that shape is let through: the same digits on
+// their own, or behind anything else with dots, are still a number.
+func TestLoggerKeepsAWhatsAppWebVersion(t *testing.T) {
+	t.Parallel()
+
+	for value, want := range map[string]string{
+		"2.3000.1057788672":     "2.3000.1057788672",
+		"1057788672":            "[redacted]",
+		"to.5541988887777":      "to.[redacted]",
+		"12.3000.5541988887777": "12.3000.[redacted]",
+	} {
+		var out bytes.Buffer
+		logger := observability.NewLogger(&out, "info", "inst-a", "1.0.0")
+		logger.Info().Str("value", value).Msg("dialing")
+		if !strings.Contains(out.String(), `"value":"`+want+`"`) {
+			t.Errorf("%q went out as %s, want %q", value, out.String(), want)
+		}
+	}
+}
+
 func TestLoggerCarriesTheInstanceAndVersion(t *testing.T) {
 	t.Parallel()
 

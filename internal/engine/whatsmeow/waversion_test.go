@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -248,6 +249,71 @@ func TestARefusalFetchesAtOnceOrAtTheEndOfTheGap(t *testing.T) {
 	source.outdated()
 	f.wait(t)
 	waitVersion(t, source, above(embedded, 4))
+}
+
+// A start that runs out of time says so, and says which version it dials with: that line is
+// what tells an instance stuck on an old build from one that is following WhatsApp.
+func TestAStartThatRunsOutOfTimeSaysWhichVersionItDialsWith(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	hang := func(ctx context.Context) (WAVersion, error) {
+		<-ctx.Done()
+		return WAVersion{}, ctx.Err()
+	}
+	source := newVersionSource(VersionOptions{Refresh: time.Hour, Fetch: hang}, zerolog.New(&out))
+	source.firstTimeout = time.Millisecond
+	source.start()
+	source.close()
+
+	var line struct {
+		Level, Embedded, Error string
+		Version                string `json:"wa_version"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &line); err != nil {
+		t.Fatalf("start logged %q, want one line: %v", out.String(), err)
+	}
+	embedded := waStore.GetWAVersion().String()
+	if line.Level != "warn" || line.Version != embedded || line.Embedded != embedded || line.Error == "" {
+		t.Fatalf("start logged %q, want a warning with the version in use and the compiled-in %s", out.String(), embedded)
+	}
+}
+
+// A close that cancels a fetch in flight is not a failure to reach WhatsApp, and is not
+// logged as one.
+func TestACloseDuringAFetchLogsNothing(t *testing.T) {
+	t.Parallel()
+
+	embedded := waStore.GetWAVersion()
+	started := make(chan struct{}, 2)
+	calls := 0
+	fetch := func(ctx context.Context) (WAVersion, error) {
+		calls++
+		started <- struct{}{}
+		if calls == 1 {
+			return embedded, nil
+		}
+		<-ctx.Done()
+		return WAVersion{}, ctx.Err()
+	}
+	var out bytes.Buffer
+	source := newVersionSource(VersionOptions{Refresh: time.Hour, Fetch: fetch}, zerolog.New(&out))
+	fire := make(chan time.Time, 1)
+	fire <- time.Time{}
+	source.after = func(time.Duration) <-chan time.Time { return fire }
+	source.start()
+	<-started
+	source.outdated()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no fetch was in flight to close over")
+	}
+	source.close()
+
+	if out.Len() != 0 {
+		t.Fatalf("a close during a fetch logged %q", out.String())
+	}
 }
 
 func waitVersion(t *testing.T, source *versionSource, want WAVersion) {
