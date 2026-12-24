@@ -1,16 +1,18 @@
-Write every node meowcaller sends from whatsmeow's event dispatch through one ordered queue, off the dispatch.
+Write every node meowcaller sends for a 1:1 call from whatsmeow's event dispatch through one ordered queue, off the dispatch.
 
 Origin: fazer-ai/whatsapp-connector, upstream meowcaller code (not from a pull request).
 
-Why: patch 0014 moved the preaccept off the dispatch, and four writes were still made on it: the relaylatency responses, the deferred accept that a mute_v2 sends, the typed call-control acks and the video acks. whatsmeow's socket writes with the socket's own context, so any of them blocking on a socket that stopped draining held every node behind it, the account's messages and call terminations included, until the socket closed. A goroutine per write would let them overtake each other, and the order matters (preaccept, relaylatency, accept), so they go through sendLater: a FIFO drained by one goroutine that exists only while there is something to send.
+Why: patch 0014 moved the preaccept off the dispatch, and other writes were still made on it: the relaylatency responses, the typed call-control acks, the video acks, and, since the pin 59cb6900, the initial mute_v2 of a placed call and the terminates that dismiss the callee's other devices. whatsmeow's socket writes with the socket's own context, so any of them blocking on a socket that stopped draining held every node behind it, the account's messages and call terminations included, until the socket closed. A goroutine per write would let them overtake each other, and the order matters (preaccept, relaylatency, accept), so they go through sendLater: a FIFO drained by one goroutine that exists only while there is something to send.
 
 The preaccept's goroutine from 0014 is replaced by the same queue, so it keeps its place ahead of the relaylatency responses.
 
+The accept is not written from the dispatch any more, since upstream sends it from Answer, but it goes through the queue too, or an early Answer would overtake the preaccept still waiting in it. Answer waits for the write, and skips it for a call that ended before its turn.
+
 diff --git a/engine.go b/engine.go
-index 457f8df..8e5ba34 100644
+index 5a12384..9a84c8f 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -32,6 +32,12 @@ import (
+@@ -33,6 +33,12 @@ import (
  type engine struct {
  	c *Client
  
@@ -22,8 +24,8 @@ index 457f8df..8e5ba34 100644
 +
  	mu              sync.Mutex
  	calls           map[string]*engineCall // keyed by call-id
- 	staleOffers     map[string]struct{}    // offers replayed too old to answer, by call-id; see onCallRaw
-@@ -723,16 +729,12 @@ func (e *engine) onOffer(ev *events.CallOffer) {
+ 	sendCallNode    func(context.Context, waBinary.Node) error
+@@ -750,16 +756,12 @@ func (e *engine) onOffer(ev *events.CallOffer) {
  	// Answer/Reject decision. It keeps the offer alive and joins the relay election while
  	// the integrator decides — even a call the user goes on to decline has usually already
  	// been preaccepted.
@@ -43,34 +45,27 @@ index 457f8df..8e5ba34 100644
  
  	if fn := e.c.incomingCallHandler(); fn != nil {
  		fn(call)
-@@ -861,15 +863,17 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
+@@ -880,7 +882,18 @@ func (e *engine) sendAccept(callID string) error {
  		Video:      isVideo,
  	})
- 	accept.Attrs["id"] = e.c.wa.DangerousInternals().GenerateRequestID()
--	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), accept); err != nil {
--		// acceptPending is already cleared, so no later mute_v2 retries this, and
--		// the peer never learns the call was answered: end it rather than leave
--		// media running for a call nobody accepted.
--		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
--		e.finishCall(callID, "accept_failed")
--		return
--	}
--	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
+ 	accept.Attrs["id"] = e.nextCallNodeID()
+-	if err := e.transmitCallNode(context.Background(), accept); err != nil {
++	// Behind every write already queued from the dispatch, the preaccept and the
++	// relaylatency responses among them, which the caller has to see first. Waited for,
++	// so Answer reports what became of it.
++	written := make(chan error, 1)
 +	e.sendLater(func() {
-+		if err := e.c.wa.DangerousInternals().SendNode(context.Background(), accept); err != nil {
-+			// acceptPending is already cleared, so no later mute_v2 retries this, and
-+			// the peer never learns the call was answered: end it rather than leave
-+			// media running for a call nobody accepted.
-+			e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
-+			e.finishCall(callID, "accept_failed")
++		if e.lookup(callID) == nil {
++			written <- errors.New("the call ended first")
 +			return
 +		}
-+		e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
++		written <- e.transmitCallNode(context.Background(), accept)
 +	})
- 
- 	// The accept is on the wire; release any camera toggle that arrived early.
- 	e.mu.Lock()
-@@ -1055,6 +1059,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
++	if err := <-written; err != nil {
+ 		// The peer never learns the call was answered: end it here rather than leave a
+ 		// call nobody accepted, and nothing to end it.
+ 		e.finishCall(callID, "accept_failed")
+@@ -1110,6 +1123,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
  			addr:      nodeBytes(te),
  		})
  	}
@@ -78,7 +73,7 @@ index 457f8df..8e5ba34 100644
  	for _, p := range probes {
  		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
  			CallID:       ev.CallID,
-@@ -1065,11 +1070,17 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
+@@ -1120,11 +1134,17 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
  			AddressBytes: p.addr,
  		})
  		resp.Attrs["id"] = e.c.wa.GenerateMessageID()
@@ -100,7 +95,49 @@ index 457f8df..8e5ba34 100644
  }
  
  // onPreAccept records that the peer's device received and started preparing an outgoing call.
-@@ -1314,12 +1325,17 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
+@@ -1145,7 +1165,7 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
+ 		current.peerPreaccepted = true
+ 	}
+ 	e.mu.Unlock()
+-	e.announceInitialMuteState(ev.CallID, m.call)
++	e.sendLater(func() { e.announceInitialMuteState(ev.CallID, m.call) })
+ 	e.c.log.Info().
+ 		Str("call_id", ev.CallID).
+ 		Str("from", ev.From.String()).
+@@ -1335,18 +1355,23 @@ func (e *engine) dismissOtherCalleeDevices(callID string, answerer types.JID, re
+ 		if dev.User == answerer.User && dev.Server == answerer.Server && dev.Device == answerer.Device {
+ 			continue
+ 		}
+-		term := signaling.BuildTerminate(&signaling.TerminateParams{
+-			CallID: callID, To: dev, CallCreator: creator, Reason: &reason,
+-		})
+-		term.Attrs["id"] = e.nextCallNodeID()
+-		if err := e.transmitCallNode(context.Background(), term); err != nil {
+-			e.c.log.Warn().Err(err).Str("call_id", callID).Str("device", dev.String()).Msg("dismiss callee device failed")
+-			continue
+-		}
+-		e.c.log.Debug().Str("call_id", callID).Str("device", dev.String()).Str("reason", reason).Msg("dismissed callee device")
++		e.sendLater(func() { e.dismissCalleeDevice(callID, dev, creator, reason) })
+ 	}
+ }
+ 
++// dismissCalleeDevice writes one device's <terminate reason=...>.
++func (e *engine) dismissCalleeDevice(callID string, dev, creator types.JID, reason string) {
++	term := signaling.BuildTerminate(&signaling.TerminateParams{
++		CallID: callID, To: dev, CallCreator: creator, Reason: &reason,
++	})
++	term.Attrs["id"] = e.nextCallNodeID()
++	if err := e.transmitCallNode(context.Background(), term); err != nil {
++		e.c.log.Warn().Err(err).Str("call_id", callID).Str("device", dev.String()).Msg("dismiss callee device failed")
++		return
++	}
++	e.c.log.Debug().Str("call_id", callID).Str("device", dev.String()).Str("reason", reason).Msg("dismissed callee device")
++}
++
+ // sharesUserWithAny reports whether jid has the user and server of any device.
+ func sharesUserWithAny(devices []types.JID, jid types.JID) bool {
+ 	for _, dev := range devices {
+@@ -1454,12 +1479,17 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
  			e.c.log.Warn().
  				Str("action", kids[0].Tag).
  				Msg("call control ack: missing id/from")
@@ -124,7 +161,7 @@ index 457f8df..8e5ba34 100644
  		}
  		e.onUnknownCallEvent(callNode)
  		return true
-@@ -1383,11 +1399,44 @@ func (e *engine) ackVideoStanza(callNode *waBinary.Node) {
+@@ -1503,11 +1533,44 @@ func (e *engine) ackVideoStanza(callNode *waBinary.Node) {
  		e.c.log.Warn().Msg("video ack: missing id/from, not acking")
  		return
  	}

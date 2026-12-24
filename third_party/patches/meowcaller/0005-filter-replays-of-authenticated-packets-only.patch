@@ -1,0 +1,108 @@
+Filter RTP replays only on authenticated packets, with a cap.
+
+Origin: fazer-ai/whatsapp-connector, on top of 0002 (upstream PR #26).
+
+Why: PR #26's rtpReplayFilter recorded (ssrc, seq) before SRTP authentication, so a forged
+copy arriving through one relay suppressed the authentic one arriving through another,
+and packets claiming ever-changing SSRCs grew the filter without bound. The check
+(Seen) still runs first, the record (Record) now runs only once the packet
+authenticated, and at most 64 streams are tracked.
+
+Found in the review of fazer-ai/whatsapp-connector#387, rounds 5, 6 and 11. The other half
+of this patch, reading a replayed offer's age from the <call> wrapper, left with the pin
+59cb6900: upstream reads it there itself, with WhatsApp Web's 30 s limit in place of 90 s.
+
+diff --git a/engine_media.go b/engine_media.go
+index 2883b36..7feccda 100644
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -1137,7 +1137,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 		// With bind-to-all, the same packet can arrive once per relay. A
+ 		// duplicate reaching the playout buffer reads as a zero timestamp delta
+ 		// and resets it, so drop replays before any processing.
+-		if rtpDedup.Duplicate(vh.Ssrc, vh.SequenceNumber) {
++		if rtpDedup.Seen(vh.Ssrc, vh.SequenceNumber) {
+ 			continue
+ 		}
+ 		kind := classifyMediaPayload(vh)
+@@ -1150,6 +1150,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 				e.c.diag.Emit("app_data", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+ 				continue
+ 			}
++			rtpDedup.Record(vh.Ssrc, vh.SequenceNumber)
+ 			receiver := appDataReceivers[media.receiver]
+ 			if receiver == nil {
+ 				receiver = &appDataReceiver{}
+@@ -1190,6 +1191,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 				e.c.diag.Emit("video", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+ 				continue
+ 			}
++			rtpDedup.Record(vh.Ssrc, vh.SequenceNumber)
+ 			vh = media.Header
+ 			videoState := videoReceiveStates[media.receiver]
+ 			if videoState == nil {
+@@ -1312,6 +1314,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 			continue
+ 		}
+ 		lateAudio.accept(vh.Ssrc, vh.SequenceNumber)
++		rtpDedup.Record(vh.Ssrc, vh.SequenceNumber)
+ 		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
+ 		e.c.diag.Emit("rtp", map[string]any{
+ 			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
+diff --git a/engine_relay_fanout.go b/engine_relay_fanout.go
+index be4eba7..b1d279c 100644
+--- a/engine_relay_fanout.go
++++ b/engine_relay_fanout.go
+@@ -205,6 +205,9 @@ func (f *relayFanout) Close() error {
+ // duplicates reaching the playout buffer read as a zero-timestamp delta, which
+ // resets it and audibly glitches the stream. A 1024-slot ring per SSRC covers
+ // ~61s of 60ms audio frames — far beyond any realistic reorder window.
++// maxReplayStreams bounds how many SSRCs the filter tracks.
++const maxReplayStreams = 64
++
+ type rtpReplayFilter struct {
+ 	streams map[uint32]*replayRing
+ }
+@@ -219,20 +222,36 @@ func newRtpReplayFilter() *rtpReplayFilter {
+ 	return &rtpReplayFilter{streams: make(map[uint32]*replayRing)}
+ }
+ 
+-// Duplicate records (ssrc, seq) and reports whether it was already seen.
+-func (r *rtpReplayFilter) Duplicate(ssrc uint32, seq uint16) bool {
++// Seen reports whether (ssrc, seq) was already recorded, without recording it.
++// The check runs before SRTP authentication and the record after it, so a forged
++// copy arriving through one relay cannot suppress the authentic one arriving
++// through another.
++func (r *rtpReplayFilter) Seen(ssrc uint32, seq uint16) bool {
++	ring, ok := r.streams[ssrc]
++	if !ok || !ring.primed {
++		return false
++	}
++	slot := int(seq) % 1024
++	word, bit := slot/64, uint(slot%64)
++	return ring.seen[word]&(1<<bit) != 0 && ring.seq[slot] == seq
++}
++
++// Record marks (ssrc, seq) as seen. Call it once the packet authenticated.
++func (r *rtpReplayFilter) Record(ssrc uint32, seq uint16) {
+ 	ring, ok := r.streams[ssrc]
+ 	if !ok {
++		// Authenticated or not, a 1:1 call carries a handful of SSRCs. Past the
++		// cap an unknown stream is passed through unfiltered rather than given a
++		// ring, so the filter's memory stays bounded whatever the peer sends.
++		if len(r.streams) >= maxReplayStreams {
++			return
++		}
+ 		ring = &replayRing{}
+ 		r.streams[ssrc] = ring
+ 	}
+ 	slot := int(seq) % 1024
+ 	word, bit := slot/64, uint(slot%64)
+-	if ring.primed && ring.seen[word]&(1<<bit) != 0 && ring.seq[slot] == seq {
+-		return true
+-	}
+ 	ring.primed = true
+ 	ring.seen[word] |= 1 << bit
+ 	ring.seq[slot] = seq
+-	return false
+ }

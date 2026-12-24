@@ -7,56 +7,217 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
-### engine/signaling — `implemented`
+### signaling/group — `implemented`
 
-- Offers older than the caller's 90s ring timeout are ignored. On reconnect
-  the server replays call stanzas queued while the client was offline —
-  including offers minutes old whose terminate sits right behind them in the
-  same backlog. Treating such an offer as live rings the consumer and races
-  the queued terminate (`OnIncomingCall` fires, then the call vanishes before
-  `Answer` lands). The age comes from the wrapper's server-computed `e`
-  attribute (0 on live delivery), so local clock skew cannot misfire the
-  gate. Live-validated against a 16-stanza offline backlog.
+- `BuildActiveGroupAccept` takes a `video` flag, and answering a video group
+  invite sends the `<video>` child. An audio-only `<accept>` to a video group
+  offer gets the join terminated by the server about 0.4 s later. Breaking:
+  callers of `BuildActiveGroupAccept` pass the flag.
 
+### engine/group-relay — `implemented`
 
-### media/video-send — `implemented`
+- A group call follows its relay when an allocation no longer lists the relay
+  the media is connected to. A group call we start moves to a new relay
+  endpoint when the first participant joins; before, the allocation refresh
+  failed with "active relay missing from group allocation" every second and
+  the call lost its media. The media loop now dials the new endpoint with the
+  call's relay credentials, sends the consent ping, swaps the channel under
+  every sender and the receive loop, and sends the allocate for the new relay.
+  Video waits for a fresh IDR. A failed reconnect ends the media, which ends
+  the call and terminates the peer. A group update with a relay wakes the
+  refresh at once instead of on the next 1 s keepalive.
 
-- `SetVideoOrientation` now also stamps the CVO rotation into the low two
-  bits of the outbound video RTP extension's MediaFrameInfo (TS 26.114
-  clockwise quarter turns). Receivers render by these in-band bits, not the
-  stanza-level orientation, so a sender that left them zero showed its video
-  rotated on any peer whose frames need rotation. Live-validated: relayed
-  portrait video renders upright on the peer.
+### engine/group-rekey — `implemented`
 
+- A `group_update` that repeats the committed transaction is no longer dropped
+  whole. It fills in PIDs for connected devices the committed roster lacks
+  (never changing a held PID) and adopts a newer relay allocation. A call-link
+  join's `group_update` repeats the join ack's transaction this way, with the
+  PIDs, the relay and `rekey='1'`.
+- A rekey request is answered from the committed roster at that exact
+  transaction, at most once per transaction, and not when an epoch for it is
+  already installed. A join ack that asks for a rekey outside the waiting room
+  is answered too.
 
-### engine/video-state — `implemented`
+### engine/lifecycle — `implemented`
 
-- On incoming 1:1 calls, `SetVideoEnabled` and `SetVideoOrientation` are
-  parked until the deferred callee `<accept>` is actually on the wire, then
-  applied in order. The engine reports `CallPhaseActive` on first decoded RTP,
-  ~100ms before the mute_v2-deferred accept goes out; a consumer toggling its
-  camera in that window (a call that starts as video) emitted a video-state
-  stanza no real client sends pre-accept, and the caller's phone kept
-  streaming video but went microphone-silent for the whole call.
-  Live-validated: audio flows on calls answered as video.
+- When the media loop stops on its own (relay connect or receive failure, a
+  failed relay reconnect) rather than through a local hangup or a peer
+  terminate, the call now ends with reason `media_lost` and the peer is sent a
+  bare `<terminate>`. Before, the error was only logged: the call stayed open
+  locally with no media, and the peer sat on "Reconnecting" until its own
+  timeout.
 
+### engine/video — `implemented`
 
-### media/relay-fanout — `implemented`
+- A peer's PLI/FIR now only asks the source for an IDR (`OnVideoKeyframeRequest`);
+  it no longer holds back our outbound deltas until the next IDR. iPhones send
+  PLIs several times a minute on a clean path, so each one froze our video for
+  up to a GOP. The IDR gate stays for local breaks (video start, resume after an
+  upgrade gate).
+- While the relay channel holds more than 15000 bytes not yet on the wire
+  (WhatsApp's `vid_rc.sctp_buffer_high_threshold_bytes`), each new video access
+  unit is dropped whole and video waits for the next IDR, which the source is
+  asked for. The channel is unordered with no retransmissions, so before this
+  the overflow dropped single packets and broke every frame until the next
+  keyframe. `RelayMediaChannel.BufferedAmount` exposes the backlog.
 
-- Bind and allocate on every relay in the offer for 1:1 calls, broadcast
-  outbound packets to all of them, and merge inbound behind an (SSRC, seq)
-  replay filter; the keepalive re-sends each relay its own allocate. Phones
-  run client-side relay election shortly after accept and move their media to
-  the offered relay they measured closest, so a callee bound to a single
-  relay goes deaf 5–8 comfort-noise packets in (#21, #22); web callers never
-  migrate, which is why single-relay binding appeared to work from WhatsApp
-  Web. relaylatency probes are now answered only for relays present in the
-  offer, so the election cannot settle on the caller's own nearest edge — a
-  relay the callee holds no tokens for. Group calls keep the previous
-  single-relay semantics. Live-validated against Android (consumer and
-  Business), iPhone, and web callers; the live relay hop has no KAT vector,
-  matching the validation state of the existing relay code.
+### mlow/encoder — `implemented` (output unchanged)
 
+- The FFT twiddles and the LPC DCT cosine tables are built once and reused
+  instead of recomputed on every frame. Each cached value comes from the same
+  float32 expression as before, so the encoder output is bit-identical
+  (checked against the uncached FFT and a fresh table build, and by hashing
+  200 encoded frames before and after on arm64 and amd64). Encode time per
+  60 ms frame: 2.06 ms to 1.44 ms on arm64, 3.25 ms to 1.53 ms on amd64.
+  Carries over the idea of #19 (@Herrie82), whose float64 twiddles changed
+  the output.
+
+### relay/transport — `implemented`
+
+- `WithMediaPacketConn` (client) and `relay.WithPacketConn` let the caller
+  supply the datagram socket each relay media connection runs over, for
+  example a SOCKS5 UDP association, so media can leave through the same exit
+  as signalling. Without it a host UDP socket is bound as before. A factory
+  that returns no socket and no error fails the connect. whatsapp-rust has the
+  same hook (#1849). Carries over #44 (@viktorvillalobos).
+
+### engine/ack — `implemented`
+
+- A server error ack ends a 1:1 call only when it acks our `<offer>` (or has
+  no `type`). An error ack on an `<accept>` or any other call stanza is logged
+  and the call kept. Before, any error ack ended the call, so a coexistence
+  account whose accept was acked with `error="500"` dropped a call the caller
+  already saw as connected. WA Web hands the ack's `type` to its engine;
+  whatsapp-rust fails a call only on an offer ack error. Carries over #50
+  (@sanjuniperodee) without its 6 s audio guard.
+
+### engine/offer — `implemented`
+
+- `WithOfferGate` lets the caller decide, per inbound offer, whether the
+  library engages. A refused offer is not decrypted, gets no `<preaccept>`,
+  starts no media and does not reach `OnIncomingCall`. The gate sees an
+  `IncomingOffer` (call id, sender, creator, group, video).
+- `Client.HookError` reports whether the raw call hook installed into the
+  wrapped whatsmeow client, so a caller can treat calls as unavailable after a
+  whatsmeow update breaks it.
+- Carries over #46 (@viktorvillalobos).
+
+### engine/offer — `implemented`
+
+- An `<offer>` the server replays from the offline queue 30 s or more after it
+  was sent (the `<call>` wrapper's `e` attribute) is no longer preaccepted or
+  rung. WA Web rings an offer only while `e` is under 30 s
+  (`WAWebVoipIncomingOfferRoute.isFreshIncomingOffer`). Before, a reconnect
+  could ring a call that had ended minutes ago and race its queued terminate
+  (#26, part 4).
+
+### call-link/waiting-room — `implemented`
+
+- A pending call-link join sends its waiting-room heartbeat every 10 s, WA
+  Web's `heartbeat_interval_s` default, instead of every 15 s. Three heartbeats
+  in a row that cannot be sent end the join with reason
+  `waiting_room_heartbeat_failed`; before, failures were logged at debug and
+  the call waited forever.
+
+### source/opus — `implemented`
+
+- `OpusFile` skips the `OpusTags` comment header. It passed that packet to the
+  decoder, which failed with `malformed packet`, so no Ogg/Opus file played. A
+  generated one-second tone fixture covers it (reported in #48).
+
+### player — `implemented`
+
+- `Player` now hands the encoder exactly `FrameSamples` per frame. Longer
+  source frames are split across ticks, shorter ones are joined, an empty read
+  from a live source sends silence, and the last partial frame is zero-padded on
+  EOF. The encoder refuses any other length, and the send loop then sent nothing
+  for that tick, so a source that forwarded the multi-frame blocks the receive
+  path delivers (video calls) played no audio at all (#54).
+
+### engine/group-video — `implemented`
+
+- `StartVideo` in a group video call now turns the camera on directly: the
+  sender opens ungated and `<video state=1 dec=H264>` goes to the call. It used
+  to run the 1:1 upgrade handshake (`state=11`), which no group participant
+  answers, so outbound video stayed gated for the rest of the call. An audio
+  group call refuses `StartVideo`. Ported from whatsapp-rust #2221.
+
+### relay/tokens — `implemented`
+
+- A `<te2>` relay endpoint that names its token with `xtoken_id` (a
+  cross-region relay) now uses that token, in the 1:1 offer ack and in a
+  group update. It was read as token 0, which belongs to another relay, so the
+  allocate was refused with 452. A valid `token_id` still wins. Ported from
+  whatsapp-rust #1912 and #2220.
+
+### signaling/video — `implemented`
+
+- A 1:1 video `<offer>` now advertises `screen_width="0" screen_height="0"`,
+  as WA Web's call engine emits it. The 1920x1080 it used to send is the group
+  shape; on a 1:1 offer the callee answered but never rendered the stream.
+  Group offers keep 1920x1080.
+
+### engine/reject — `implemented`
+
+- A `<reject>` no longer ends every call. On an outgoing 1:1 call a `busy` or
+  `enc` reject speaks for one device and the callee's other devices keep
+  ringing. A reject on an inbound call comes from another device of this
+  account (for example the hosted `@hosted.lid` device on a coexistence number,
+  #35, or a sibling declining for itself, #47), so the caller's `<terminate>`
+  ends the call instead. A group participant's reject keeps the group call.
+- When a callee device accepts or declines an outgoing 1:1 call, the caller now
+  sends `<terminate reason="accepted_elsewhere">` or `"rejected_elsewhere"` to
+  each other device the offer rang, one stanza per device, so they stop ringing
+  (#39). An accept from a sender outside the rung devices' user (a phone-number
+  JID for a LID offer) dismisses none, since the answering device could be
+  among them.
+- `<reject>` carries `count="0"`, as WA Web sends it.
+
+### relay — `implemented`
+
+- The relay media DataChannel is now unordered with no retransmissions, the
+  options WA Web uses (`WAWebVoipRelayConnectionUtils`: `ordered: false`,
+  `maxRetransmits: 0`). It was reliable and ordered, so one lost packet held
+  back every later one until it was retransmitted. `datachannel.Dial` never
+  applies the channel type to a pre-negotiated channel, so the SCTP stream is
+  configured directly.
+- Audio RTP that arrives after a newer packet of the same stream, or twice, is
+  dropped before decoding. With unordered delivery a late packet would run the
+  decoder backwards and reset the playout buffer. A packet more than 256
+  sequence numbers behind is taken as a restarted stream, not dropped.
+
+### rtp/h264 — `implemented`
+
+- Video RTP behind a sequence gap is held for up to 100 ms (at most 128
+  packets) so a reordered packet can fill the gap before the access unit
+  assembler sees it. Before, any gap dropped video until the next keyframe and
+  asked the peer for one, and the unordered DataChannel makes reordering more
+  common. A gap still open after the hold is taken as loss, as before. Late
+  and duplicate packets are dropped; a jump of 1000 or more ahead, or more
+  than 256 behind, is a restarted stream. The hold length follows
+  whatsapp-rust `fec_receive.rs` (`HOLD_MS`, a local policy there, not a
+  verified WA value). Held packets are given up on the next video packet, not
+  by a timer.
+
+### engine/mute — `implemented`
+
+- An incoming 1:1 call now sends `<accept>` as soon as `Answer` is called.
+  Before, the callee held the accept until the caller's first `<mute_v2>`, so
+  it never accepted a call from a caller that sends none, such as
+  whatsapp-rust. The Barback end-to-end test
+  `TestDirectCallCalleeAcceptReachesCaller` covers a caller that sends
+  `mute_v2` and one that never does.
+- An outgoing 1:1 call announces its microphone state with `<mute_v2>` once
+  the callee has preaccepted and its media is flowing.
+- Added `Call.SetMuted` and `Call.IsMuted`. A muted call sends silence instead of
+  the Player's audio and announces the new state to the peer.
+
+### e2e/barback — `implemented`
+
+- Added an opt-in end-to-end harness in its own module (`e2e/`). It pairs two
+  linked devices against a Barback binary named by `BARBACK_BIN` and places a
+  1:1 call that must carry audio both ways.
 
 ### media/group-runtime — `KAT-verified`
 

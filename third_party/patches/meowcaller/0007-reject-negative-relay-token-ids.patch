@@ -10,10 +10,10 @@ on the client hangs. Measured with a probe: the unpatched parser panics with
 round 10.
 
 diff --git a/engine.go b/engine.go
-index 2b88830..ee8517a 100644
+index 9eb4599..34bdbaf 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -1769,7 +1769,9 @@ func parseIndexedTokens(node *waBinary.Node, tag string) [][]byte {
+@@ -1916,7 +1916,9 @@ func parseIndexedTokens(node *waBinary.Node, tag string) [][]byte {
  				id = n
  			}
  		}

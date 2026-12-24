@@ -1117,8 +1117,8 @@ func (s *Session) adopt(ctx context.Context, client *wm.Client) bool {
 	if s.callMedia != nil {
 		caller = meowcaller.NewClient(client,
 			meowcaller.WithLogger(s.log.With().Str("sub", "calls").Logger()),
-			meowcaller.WithOfferGate(func(event *waEvents.CallOffer) bool {
-				return s.engagesOfferFrom(retiredHandler, event)
+			meowcaller.WithOfferGate(func(offer meowcaller.IncomingOffer) bool {
+				return s.engagesOfferFrom(retiredHandler, offer.Event)
 			}))
 		caller.OnIncomingCall(func(call *meowcaller.Call) { s.ringingFrom(retiredHandler, call) })
 	}

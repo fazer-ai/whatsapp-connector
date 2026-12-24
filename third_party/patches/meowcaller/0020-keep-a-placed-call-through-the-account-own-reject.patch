@@ -1,0 +1,53 @@
+Keep a placed call up when this account's own device rejects it.
+
+Origin: fazer-ai/whatsapp-connector#473.
+
+Why: 59cb6900 keeps an inbound call up whatever another device of this account says about
+it, and leaves the outgoing side ending on any reject without `busy` or `enc`. A reject from
+a device linked to the caller's own account says nothing about the contact, and on a call
+the contact already answered it closed the line on this side alone: the contact was sent no
+<terminate>. It is now logged and ignored in both directions.
+
+diff --git a/engine.go b/engine.go
+index d994bbd..3fa0b0c 100644
+--- a/engine.go
++++ b/engine.go
+@@ -1328,6 +1328,11 @@ func (e *engine) onReject(ev *events.CallReject) {
+ 	case m.group:
+ 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("group participant reject keeps the call")
+ 		return
++	case e.isOwnAccount(ev.From):
++		// Another device linked to this account cannot refuse a call this client placed,
++		// and its reject says nothing about the devices of the callee.
++		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject from this account's own device keeps the call")
++		return
+ 	case m.direction == CallDirectionIncoming:
+ 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject on an inbound call; waiting for the caller's terminate")
+ 		return
+@@ -1339,6 +1344,26 @@ func (e *engine) onReject(ev *events.CallReject) {
+ 	e.finishCall(ev.CallID, "rejected")
+ }
+ 
++// isOwnAccount reports whether jid is a device of the account this client is logged in to.
++func (e *engine) isOwnAccount(jid types.JID) bool {
++	if e.c.wa == nil || e.c.wa.Store == nil || jid.User == "" {
++		return false
++	}
++	server := jid.Server
++	switch server { // the hosted device of a coexistence number
++	case types.HostedLIDServer:
++		server = types.HiddenUserServer
++	case types.HostedServer:
++		server = types.DefaultUserServer
++	}
++	for _, self := range []types.JID{e.c.wa.Store.GetLID(), e.c.wa.Store.GetJID()} {
++		if self.User == jid.User && self.Server == server {
++			return true
++		}
++	}
++	return false
++}
++
+ // stillRinging takes a device that cannot take the call off the ones an outgoing offer
+ // rang, and reports whether the call goes on without it: another device it rang may still
+ // answer, or one already has. A sender named in another identity space (a phone-number

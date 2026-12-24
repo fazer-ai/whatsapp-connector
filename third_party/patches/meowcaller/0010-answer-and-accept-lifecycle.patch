@@ -1,20 +1,12 @@
-Accept a call whose mute handshake came before Answer, end it when the accept cannot be sent, and keep OnReady from following OnEnd.
+End a call whose accept cannot be sent, and keep OnReady from following OnEnd.
 
 Origin: fazer-ai/whatsapp-connector, upstream meowcaller code (not from a pull request).
 
-Why, three defects in how an incoming call is answered, the path the connector uses
-when an agent answers in the browser while the phone rings:
+Why, two defects in how an incoming call is answered:
 
-- The callee <accept> waits for the caller's first <mute_v2>, and a <mute_v2> that
-  arrived before Answer was dropped as "not awaiting accept". Answer then only set the
-  flag, and the call stayed unaccepted until some later mute change. In the spike calls
-  (fazer-ai/whatsapp-connector#235) the first <mute_v2> came in the same second as
-  Answer, after it; the early case was not observed, but its failure is a call that is
-  never accepted and says nothing. The early handshake is now remembered, with the from
-  and call-creator it carried, and Answer sends the accept itself when one is there.
-- When sending the accept failed, acceptPending was already cleared, so nothing retried
-  it, and the call and its media workers stayed up for a peer that never learned it was
-  answered. The call is now finished as "accept_failed".
+- When sending the accept failed, nothing ended the call here, and it stayed for a peer that
+  never learned it was answered. The call is now finished as "accept_failed", and Answer
+  returns the error.
 - The media loop fired OnReady itself, outside any ordering with OnEnd, and setPhase
   runs the state callback synchronously: a hangup from that callback, or a concurrent
   one, could deliver OnEnd before OnReady ran. OnReady and OnEnd now go through one
@@ -26,26 +18,15 @@ when an agent answers in the browser while the phone rings:
   change: when another goroutine is already delivering, OnEnd runs on that goroutine,
   so Hangup can return before OnEnd has run.
 
-Found in the review of fazer-ai/whatsapp-connector#387, rounds 15, 16 and 17.
+Found in the review of fazer-ai/whatsapp-connector#387, rounds 15, 16 and 17. What this
+patch did for a <mute_v2> that arrived before Answer left with the pin 59cb6900: upstream
+sends the <accept> from Answer and no longer waits for one.
 
 diff --git a/engine.go b/engine.go
-index 8ecb745..16e5feb 100644
+index b5b9d5e..6fcc490 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -81,6 +81,12 @@ type engineCall struct {
- 
- 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
- 	acceptPending bool
-+	// earlyMute records a first <mute_v2> that arrived on an incoming call before
-+	// Answer, with the from and call-creator it carried, so Answer can send the
-+	// accept itself instead of waiting for a handshake that already happened.
-+	earlyMute        bool
-+	earlyMuteFrom    types.JID
-+	earlyMuteCreator types.JID
- 	// acceptSent flips once the <accept> is actually on the wire. Video-state
- 	// stanzas sent before it are a sequence no real client produces, and phones
- 	// react badly (observed: the caller's microphone goes silent while their
-@@ -133,19 +139,61 @@ func (e *engine) requireRawCallAdapter() error {
+@@ -193,19 +193,61 @@ func (e *engine) requireRawCallAdapter() error {
  	return nil
  }
  
@@ -115,48 +96,17 @@ index 8ecb745..16e5feb 100644
  }
  
  // playerAndSink returns the Call's current Player and sink under its lock (the engine's
-@@ -761,10 +809,16 @@ func (e *engine) answer(c *Call) error {
- 	}
- 	e.mu.Lock()
- 	m.acceptPending = true
-+	early, from, creator := m.earlyMute, m.earlyMuteFrom, m.earlyMuteCreator
-+	m.earlyMute = false
- 	e.mu.Unlock()
- 
- 	c.setPhase(CallPhaseConnecting)
- 	e.maybeStartMedia(c.id)
-+	if early {
-+		e.c.log.Info().Str("call_id", c.id).Msg("mute_v2 arrived before Answer; sending the deferred accept now")
-+		e.sendAccept(c.id, from, creator)
-+	}
- 	return nil
- }
- 
-@@ -789,7 +843,11 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
+@@ -827,6 +869,9 @@ func (e *engine) sendAccept(callID string) error {
  	})
- 	accept.Attrs["id"] = e.c.wa.DangerousInternals().GenerateRequestID()
- 	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), accept); err != nil {
-+		// acceptPending is already cleared, so no later mute_v2 retries this, and
-+		// the peer never learns the call was answered: end it rather than leave
-+		// media running for a call nobody accepted.
- 		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
+ 	accept.Attrs["id"] = e.nextCallNodeID()
+ 	if err := e.transmitCallNode(context.Background(), accept); err != nil {
++		// The peer never learns the call was answered: end it here rather than leave a
++		// call nobody accepted, and nothing to end it.
 +		e.finishCall(callID, "accept_failed")
- 		return
+ 		return fmt.Errorf("meowcaller: send accept: %w", err)
  	}
- 	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
-@@ -1240,6 +1298,11 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
- 		e.mu.Lock()
- 		m := e.calls[callID]
- 		pending := m != nil && m.acceptPending
-+		if m != nil && !pending && !m.group && m.direction == CallDirectionIncoming && !m.acceptSent && !m.earlyMute {
-+			m.earlyMute = true
-+			m.earlyMuteFrom = callNode.AttrGetter().JID("from")
-+			m.earlyMuteCreator = mv.JID("call-creator")
-+		}
- 		e.mu.Unlock()
- 		if m != nil && m.call != nil {
- 			if fn := m.call.onMuteStateFn(); fn != nil {
-@@ -1439,10 +1502,7 @@ func (e *engine) finishCall(callID, reason string) {
+ 	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted")
+@@ -1584,10 +1629,7 @@ func (e *engine) finishCall(callID, reason string) {
  			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("close call audio sink failed")
  		}
  	}
@@ -169,10 +119,10 @@ index 8ecb745..16e5feb 100644
  
  // installCallAckHook injects an "ack" entry into whatsmeow's unexported nodeHandlers map
 diff --git a/engine_media.go b/engine_media.go
-index 75a9186..f86c544 100644
+index be464e1..cb71665 100644
 --- a/engine_media.go
 +++ b/engine_media.go
-@@ -1293,9 +1293,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+@@ -1388,9 +1388,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
  		if rtpIn++; rtpIn == 1 {
  			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
  			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
@@ -190,16 +140,16 @@ index 75a9186..f86c544 100644
  			}
  		}
 diff --git a/livecall.go b/livecall.go
-index 80b9b28..eef47a1 100644
+index cdc8592..1411659 100644
 --- a/livecall.go
 +++ b/livecall.go
 @@ -21,6 +21,9 @@ type Call struct {
- 	player                    *Player
- 	sink                      AudioSink
- 	onReady                   func()
-+	readyClaimed              bool     // OnReady was queued; see claimReady
-+	notifyQ                   []func() // OnReady/OnEnd waiting to run, in order; see deliver
-+	delivering                bool     // a goroutine is draining notifyQ
- 	onEnd                     func(reason string)
- 	onState                   func(CallPhase)
- 	onPeerAccept              func()
+ 	player         *Player
+ 	sink           AudioSink
+ 	onReady        func()
++	readyClaimed   bool     // OnReady was queued; see claimReady
++	notifyQ        []func() // OnReady/OnEnd waiting to run, in order; see deliver
++	delivering     bool     // a goroutine is draining notifyQ
+ 	onEnd          func(reason string)
+ 	onState        func(CallPhase)
+ 	onPeerAccept   func()

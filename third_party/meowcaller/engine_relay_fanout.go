@@ -176,17 +176,20 @@ func (f *relayFanout) ResendAllocates() error {
 	return nil
 }
 
-// PrimarySend writes to the first relay only. The experimental group-call path
-// keeps its original single-relay semantics; only 1:1 calls fan out.
-func (f *relayFanout) PrimarySend(data []byte) (int, error) {
+// BufferedAmount is the backlog of the least congested relay. Every packet goes to
+// all of them, and one that stopped draining must not hold back what the others still
+// carry.
+func (f *relayFanout) BufferedAmount() uint64 {
 	f.mu.Lock()
-	if f.closed || len(f.chans) == 0 {
-		f.mu.Unlock()
-		return 0, errFanoutClosed
-	}
-	primary := f.chans[0]
+	chans := f.chans
 	f.mu.Unlock()
-	return primary.Send(data)
+	var least uint64
+	for i, ch := range chans {
+		if n := ch.BufferedAmount(); i == 0 || n < least {
+			least = n
+		}
+	}
+	return least
 }
 
 func (f *relayFanout) Close() error {

@@ -25,10 +25,10 @@ Found in the review of fazer-ai/whatsapp-connector#387 (rounds 1, 7, 8, 9 and 10
 tracked as fazer-ai/whatsapp-connector#388.
 
 diff --git a/engine.go b/engine.go
-index 248852f..2b88830 100644
+index 9678254..9eb4599 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -48,8 +48,12 @@ type engineCall struct {
+@@ -103,8 +103,12 @@ type engineCall struct {
  	call    *Call
  	callKey []byte
  	relay   *relayData
@@ -43,7 +43,7 @@ index 248852f..2b88830 100644
  
  	creator types.JID // call-creator JID (for accept/relaylatency)
  	from    types.JID // the <call> "from" — where stanzas are addressed
-@@ -880,6 +884,30 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
+@@ -960,6 +964,30 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
  	e.maybeStartMedia(callID)
  }
  
@@ -72,9 +72,9 @@ index 248852f..2b88830 100644
 +}
 +
  // onRelayLatency answers the caller's relaylatency probes (the callee's half of the
- // relay election). It does NOT send the accept — that is deferred until <mute_v2>.
+ // relay election). It does not send the accept; Answer does.
  func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
-@@ -896,16 +924,13 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
+@@ -976,16 +1004,13 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
  	// and holds no tokens for us; echoing that entry back tells the caller both
  	// sides reach it, the election picks it, and the caller's media moves to a
  	// relay we were never connected to.
@@ -98,7 +98,7 @@ index 248852f..2b88830 100644
  
  	var probes []rlProbe
  	for i := range rl.GetChildren() {
-@@ -915,7 +940,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
+@@ -995,7 +1020,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
  		}
  		ag := te.AttrGetter()
  		name := ag.String("relay_name")
@@ -108,10 +108,10 @@ index 248852f..2b88830 100644
  			continue
  		}
 diff --git a/engine_media.go b/engine_media.go
-index 6acd94f..7eecd2c 100644
+index 7feccda..cd1a040 100644
 --- a/engine_media.go
 +++ b/engine_media.go
-@@ -124,7 +124,7 @@ const relayConnectGrace = 2 * time.Second
+@@ -155,7 +155,7 @@ const relayConnectGrace = 2 * time.Second
  // multi=false preserves the original single-relay behavior (group calls).
  //
  // NOT VALIDATED: live-relay only.
@@ -120,7 +120,7 @@ index 6acd94f..7eecd2c 100644
  	primary := getMediaRelayEndpoint(rd, inbound)
  	if primary == nil || len(primary.addresses) == 0 {
  		return nil, fmt.Errorf("relay has no usable endpoint")
-@@ -172,8 +172,15 @@ collect:
+@@ -203,8 +203,15 @@ collect:
  		case r := <-results:
  			pending--
  			got[r.i] = &r
@@ -138,7 +138,7 @@ index 6acd94f..7eecd2c 100644
  			}
  		case <-grace:
  			break collect
-@@ -214,7 +221,7 @@ collect:
+@@ -245,7 +252,7 @@ collect:
  		return nil, fmt.Errorf("no relay reachable (%d offered)", len(targets))
  	}
  	e.c.log.Info().Int("connected", len(chans)).Int("offered", len(targets)).Strs("relays", names).Msg("relay fanout established")
@@ -147,11 +147,11 @@ index 6acd94f..7eecd2c 100644
  }
  
  // connectOneRelay opens the relay DataChannel and sends the STUN allocate for a
-@@ -325,11 +332,38 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+@@ -402,7 +409,29 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
  	}
  	e.mu.Unlock()
  
--	ch, err := e.connectAndAllocateAll(ctx, rd, streamSsrcs, inbound, !isGroup)
+-	fanout, err := e.connectAndAllocateAll(ctx, rd, streamSsrcs, inbound, !isGroup)
 +	// Each relay the fanout keeps is recorded the moment it connects, for
 +	// onRelayLatency to endorse, and dropped when its connection dies; one that
 +	// never connects never is.
@@ -172,23 +172,26 @@ index 6acd94f..7eecd2c 100644
 +		}
 +		e.mu.Unlock()
 +	}
-+	ch, err := e.connectAndAllocateAll(ctx, rd, streamSsrcs, inbound, !isGroup,
++	fanout, err := e.connectAndAllocateAll(ctx, rd, streamSsrcs, inbound, !isGroup,
 +		func(name string) { setBound(name, true) },
 +		func(name string) { setBound(name, false) })
  	if err != nil {
  		return err
  	}
- 	defer ch.Close()
+@@ -414,6 +443,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 		m.relayNudge = relayNudge
+ 	}
+ 	e.mu.Unlock()
 +	// Recv waits for a packet or for the fanout to close, not for ctx: a relay
 +	// that goes quiet with its transport still open would otherwise hold this
 +	// goroutine, the readers and the sockets past hangup.
 +	stopCloseOnCancel := context.AfterFunc(ctx, func() { _ = ch.Close() })
 +	defer stopCloseOnCancel()
  	allocateState := newGroupRelayAllocateStateWithHBHFEC(
- 		ch.allocs[0],
+ 		fanout.allocs[0],
  		rd.relayKeyASCII,
 diff --git a/engine_relay_fanout.go b/engine_relay_fanout.go
-index b2fc440..5efa648 100644
+index b1d279c..72e1b9e 100644
 --- a/engine_relay_fanout.go
 +++ b/engine_relay_fanout.go
 @@ -41,7 +41,10 @@ var errFanoutClosed = errors.New("meowcaller: relay fanout closed")

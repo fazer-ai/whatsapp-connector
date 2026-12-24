@@ -17,10 +17,10 @@ Why, two lifecycle defects on the 1:1 path:
 Found in the review of fazer-ai/whatsapp-connector#387, round 14.
 
 diff --git a/engine.go b/engine.go
-index ba5e65e..8ecb745 100644
+index 34bdbaf..b5b9d5e 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -551,6 +551,9 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
+@@ -595,6 +595,9 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
  	})
  
  	if err := cli.DangerousInternals().SendNode(ctx, offer); err != nil {
@@ -31,10 +31,10 @@ index ba5e65e..8ecb745 100644
  	}
  	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
 diff --git a/engine_media.go b/engine_media.go
-index 7e4e1e2..75a9186 100644
+index cd1a040..be464e1 100644
 --- a/engine_media.go
 +++ b/engine_media.go
-@@ -1293,8 +1293,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+@@ -1388,8 +1388,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
  		if rtpIn++; rtpIn == 1 {
  			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
  			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
@@ -45,10 +45,10 @@ index 7e4e1e2..75a9186 100644
  					fn()
  				}
 diff --git a/livecall.go b/livecall.go
-index 67c10dd..80b9b28 100644
+index 14e5c08..cdc8592 100644
 --- a/livecall.go
 +++ b/livecall.go
-@@ -753,11 +753,15 @@ func (c *Call) onMuteStateFn() func(bool) {
+@@ -789,11 +789,15 @@ func (c *Call) onMuteStateFn() func(bool) {
  }
  
  // setPhase advances the call's phase and fires OnStateChange (used by the engine).
@@ -67,7 +67,7 @@ index 67c10dd..80b9b28 100644
  	}
  	c.phase = next
  	fn := c.onState
-@@ -765,4 +769,5 @@ func (c *Call) setPhase(next CallPhase) {
+@@ -801,4 +805,5 @@ func (c *Call) setPhase(next CallPhase) {
  	if fn != nil {
  		fn(next)
  	}

@@ -1,20 +1,26 @@
 package meowcaller
 
 import (
+	"net"
+
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
-// Option configures optional aspects of the call/media types: the diagnostic logger, and
-// the gate on which inbound offers are engaged. The zero configuration logs nothing and
-// engages every offer.
+// Option configures optional aspects of the client: the diagnostic logger,
+// the diagnostics recorder, the media socket and the inbound offer gate. The
+// zero configuration logs nothing, binds host UDP sockets and engages every
+// offer.
 type Option func(*config)
 
 type config struct {
-	log       zerolog.Logger
-	diag      *diag.Recorder
-	offerGate func(*events.CallOffer) bool
+	log  zerolog.Logger
+	diag *diag.Recorder
+
+	offerGate       func(IncomingOffer) bool
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 }
 
 func resolveConfig(opts []Option) config {
@@ -41,10 +47,37 @@ func WithDiagnostics(rec *diag.Recorder) Option {
 	return func(c *config) { c.diag = rec }
 }
 
-// WithOfferGate decides, per inbound offer, whether this client takes part in the call
-// at all. An offer the gate refuses is left alone: no preaccept, no per-call state and
-// no OnIncomingCall, so the call rings on the account's other devices exactly as it
-// would without this client. Without a gate every offer is engaged.
-func WithOfferGate(gate func(*events.CallOffer) bool) Option {
-	return func(c *config) { c.offerGate = gate }
+// WithMediaPacketConn makes every relay media connection run over the datagram
+// socket fn returns instead of a host UDP socket, so media can leave through the
+// same exit as signalling (a SOCKS5 UDP association, for example). fn is called
+// once per relay connection with the relay's address; the call closes the socket
+// when its media stops.
+func WithMediaPacketConn(fn func(relayAddr *net.UDPAddr) (net.PacketConn, error)) Option {
+	return func(c *config) { c.mediaPacketConn = fn }
+}
+
+// IncomingOffer is what an offer gate is told about an inbound call before the
+// library engages with it.
+type IncomingOffer struct {
+	CallID string
+	// From is the stanza's sender; Creator is the call-creator, the same user on
+	// a 1:1 call.
+	From    types.JID
+	Creator types.JID
+	// Group reports a group call or call-link invite.
+	Group bool
+	// Video reports that the offer advertises video.
+	Video bool
+	// Event is the offer itself, for what the fields above do not say: whether it
+	// advertises audio, and the group-jid of a group call that carries no roster.
+	Event *events.CallOffer
+}
+
+// WithOfferGate makes the library ask before it engages with an inbound offer.
+// When fn returns false nothing is decrypted, no <preaccept> is sent, no media
+// starts and OnIncomingCall does not fire: the device stays as passive as a
+// plain whatsmeow client. Without a gate every offer is engaged. fn runs on
+// whatsmeow's event dispatch, so keep it short.
+func WithOfferGate(fn func(IncomingOffer) bool) Option {
+	return func(c *config) { c.offerGate = fn }
 }
