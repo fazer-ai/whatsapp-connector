@@ -1328,6 +1328,11 @@ func (e *engine) onReject(ev *events.CallReject) {
 	case m.group:
 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("group participant reject keeps the call")
 		return
+	case e.isOwnAccount(ev.From):
+		// Another device linked to this account cannot refuse a call this client placed,
+		// and its reject says nothing about the devices of the callee.
+		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject from this account's own device keeps the call")
+		return
 	case m.direction == CallDirectionIncoming:
 		e.c.log.Debug().Str("call_id", ev.CallID).Msg("reject on an inbound call; waiting for the caller's terminate")
 		return
@@ -1337,6 +1342,19 @@ func (e *engine) onReject(ev *events.CallReject) {
 	}
 	e.dismissOtherCalleeDevices(ev.CallID, ev.From, terminateReasonRejectedElsewhere)
 	e.finishCall(ev.CallID, "rejected")
+}
+
+// isOwnAccount reports whether jid is a device of the account this client is logged in to.
+func (e *engine) isOwnAccount(jid types.JID) bool {
+	if e.c.wa == nil || e.c.wa.Store == nil || jid.User == "" {
+		return false
+	}
+	for _, self := range []types.JID{e.c.wa.Store.GetLID(), e.c.wa.Store.GetJID()} {
+		if self.User == jid.User && self.Server == jid.Server {
+			return true
+		}
+	}
+	return false
 }
 
 // stillRinging takes a device that cannot take the call off the ones an outgoing offer

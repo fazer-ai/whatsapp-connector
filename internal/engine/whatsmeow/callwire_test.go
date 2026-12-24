@@ -269,11 +269,17 @@ func (w *callWire) settled() {
 		Attrs:   waBinary.Attrs{"id": marker, "from": theContact, "t": "1755440000"},
 		Content: []waBinary.Node{{Tag: "user_action", Attrs: waBinary.Attrs{"call-id": marker, "call-creator": theContact}}},
 	})
+	w.acked(marker)
+}
+
+// acked returns once the client acked the stanza of that id.
+func (w *callWire) acked(id string) {
+	w.t.Helper()
 	eventually(w.t, "the client works through what it was sent", func() bool {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		for i := range w.sent {
-			if w.sent[i].Tag == "ack" && w.sent[i].AttrGetter().OptionalString("id") == marker {
+			if w.sent[i].Tag == "ack" && w.sent[i].AttrGetter().OptionalString("id") == id {
 				return true
 			}
 		}
@@ -388,6 +394,8 @@ func TestWhatEndsAPlacedCall(t *testing.T) {
 
 	web := theContact
 	web.Device = 9
+	ownPhone := waTypes.NewJID(theLine.User, waTypes.HiddenUserServer)
+	ownNumber := waTypes.NewJID("5511999990001", waTypes.DefaultUserServer)
 	refusal := func(from waTypes.JID, reason string) func(string) waBinary.Node {
 		return func(id string) waBinary.Node {
 			extra := waBinary.Attrs{}
@@ -408,7 +416,10 @@ func TestWhatEndsAPlacedCall(t *testing.T) {
 		"the phone, named by its number, is on another call": {
 			refusal(waTypes.NewJID("5541999990000", waTypes.DefaultUserServer), "busy"), "rejected",
 		},
-		"a device that was not rung is on another call": {refusal(web, "busy"), ""},
+		"a device that was not rung is on another call":           {refusal(web, "busy"), ""},
+		"another device of this account declines":                 {refusal(ownPhone, ""), ""},
+		"another device of this account is on another call":       {refusal(ownPhone, "busy"), ""},
+		"a device of this account, named by its number, declines": {refusal(ownNumber, ""), ""},
 		"the server refuses the offer": {
 			func(id string) waBinary.Node { return errorAck(id, "offer", "403") }, "server:403",
 		},
@@ -442,6 +453,7 @@ func TestARefusalAfterTheAnswerEndsNothing(t *testing.T) {
 	eventually(t, "the call is answered", func() bool { return call.State() == meowcaller.CallPhaseConnecting })
 
 	line.deliver(about(theContact, "reject", call.ID(), theLine, waBinary.Attrs{"reason": "busy"}))
+	line.deliver(about(waTypes.NewJID(theLine.User, waTypes.HiddenUserServer), "reject", call.ID(), theLine, nil))
 
 	line.stillUp(t, call)
 }
@@ -499,6 +511,8 @@ func TestAnsweringAReceivedCall(t *testing.T) {
 	line := wiredClient(t, "5511999990001", theLine)
 	line.received(t, "CALLIN1", contact, nil)
 	call := line.rings(t)
+	// The preaccept is queued when the callback returns, and whatsmeow acks the offer after.
+	line.acked("offer-CALLIN1")
 	if err := call.Answer(); err != nil {
 		t.Fatalf("answer: %v", err)
 	}
