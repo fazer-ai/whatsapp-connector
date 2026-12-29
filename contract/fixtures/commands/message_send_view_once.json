@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "id": "cmd_000046",
+  "type": "message.send",
+  "sid": "9f1c0f4e-6a2b-4c8e-9d1a-2b3c4d5e6f70",
+  "ts": 1755440000123,
+  "payload": {
+    "message_id": "3EB0A1B2C3D4E5F60808",
+    "to": {
+      "kind": "phone",
+      "id": "5541999990000"
+    },
+    "content": {
+      "type": "media",
+      "kind": "image",
+      "mime": "image/jpeg",
+      "caption": "abre só uma vez",
+      "voice_note": false,
+      "view_once": true,
+      "size": 48211,
+      "width": 1280,
+      "height": 960,
+      "ref": {
+        "kind": "url",
+        "url": "http://rails:3000/rails/active_storage/blobs/proxy/mno/foto.jpg",
+        "size": 48211,
+        "mime": "image/jpeg"
+      }
+    }
+  },
+  "reply_to": "wa:reply:cmd_000046",
+  "deadline": 1755440015123
+}

@@ -207,8 +207,11 @@ type MediaContent struct {
 	// note is an audio with `voice_note`: a client that does not know the flag renders
 	// the ordinary video it also is. Left out when false, so every frame that predates
 	// it reads the same.
-	VideoNote bool  `json:"video_note,omitempty"`
-	Size      int64 `json:"size,omitempty"`
+	VideoNote bool `json:"video_note,omitempty"`
+	// ViewOnce asks for a file the recipient opens one time. Outbound only: a file that
+	// arrives this way is not kept, and `media.download_failed` is what says so.
+	ViewOnce bool  `json:"view_once,omitempty"`
+	Size     int64 `json:"size,omitempty"`
 	// Duration is how long an audio or a video runs, in seconds.
 	Duration uint32 `json:"duration,omitempty"`
 	// Width and Height are the picture's size in pixels, for an image, a video or a

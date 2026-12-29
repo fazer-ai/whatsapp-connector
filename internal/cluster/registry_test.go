@@ -122,6 +122,21 @@ func TestLiveListsEveryRunningInstance(t *testing.T) {
 	}
 }
 
+// A client that finds no `view_once` here is talking to an instance that would ignore the
+// field on a file and send it as one that stays in the chat, and nothing in the reply
+// would say so. The entry is the only place it can find out before it sends.
+func TestAnnounceSaysTheInstanceKnowsViewOnce(t *testing.T) {
+	t.Parallel()
+
+	server, registry := newRegistry(t)
+	if err := registry.Announce(context.Background(), presence("inst-a")); err != nil {
+		t.Fatalf("Announce: %v", err)
+	}
+	if got := server.HGet("wa:instance:inst-a", "view_once"); got != "true" {
+		t.Fatalf("view_once = %q, want \"true\"", got)
+	}
+}
+
 // Whether an instance carries the voice of calls is what a client reads before it offers
 // them, so the hash says it in both directions, and a run under the same name that came
 // back without the port overwrites what the previous one said rather than inheriting it.

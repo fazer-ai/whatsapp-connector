@@ -881,3 +881,31 @@ func TestAVideoNoteTheConnectorRefusesDoesNotValidate(t *testing.T) {
 		t.Fatalf("an image with the flag false was refused: %v", err)
 	}
 }
+
+// What the schema says about a view-once send, for what TestTheSchemaRefusesTheMediaFieldsTheConnectorRefuses
+// cannot reach: that one compares content alone, and where the message goes is not in it.
+func TestAViewOnceSendToAStatusDoesNotValidate(t *testing.T) {
+	t.Parallel()
+
+	schema := compile(t, "#/definitions/command_message_send")
+	send := func(to, content string) string {
+		return `{"message_id":"3EB0","to":{"kind":"` + to + `","id":"5541999990000"},"content":` + content + `}`
+	}
+	const once = `{"type":"media","kind":"image","view_once":true}`
+	for name, tc := range map[string]struct {
+		frame string
+		valid bool
+	}{
+		"to a person":                {send("phone", once), true},
+		"to a group":                 {send("group", once), true},
+		"to a status":                {send("status", once), false},
+		"an ordinary file to status": {send("status", `{"type":"media","kind":"image","view_once":false}`), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := schema.Validate(decode(t, tc.frame)); (err == nil) != tc.valid {
+				t.Fatalf("%s: valid is %v, want %v (%v)", tc.frame, err == nil, tc.valid, err)
+			}
+		})
+	}
+}

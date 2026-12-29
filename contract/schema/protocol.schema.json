@@ -119,6 +119,8 @@
         "voice_note": { "type": "boolean" },
         "video_note": { "type": "boolean",
           "description": "a video recorded to play in a circle (WhatsApp's video message); only on a video, and absent reads as false" },
+        "view_once": { "type": "boolean",
+          "description": "outbound only: a file the recipient opens once (WhatsApp's view once); on an image, a video that is not a video note or a voice note, and absent reads as false" },
         "size": { "type": ["integer", "null"], "minimum": 0 },
         "duration": { "type": ["integer", "null"], "minimum": 0 },
         "width": { "type": ["integer", "null"], "minimum": 0,
@@ -174,6 +176,25 @@
             "properties": {
               "waveform": { "anyOf": [{ "type": "null" }, { "type": "array", "maxItems": 0 }] }
             }
+          }
+        },
+        {
+          "if": { "properties": { "view_once": { "const": true } }, "required": ["view_once"] },
+          "then": {
+            "description": "only an image, a video that is not a video note and a voice note go out as view once",
+            "anyOf": [
+              { "properties": { "kind": { "const": "image" } } },
+              { "properties": { "kind": { "const": "video" }, "video_note": { "const": false } } },
+              {
+                "description": "opus in Ogg, so a stated audio type that is not Ogg is refused; the codec is not checked here",
+                "properties": {
+                  "kind": { "const": "audio" },
+                  "voice_note": { "const": true },
+                  "mime": { "not": { "type": "string", "pattern": "^[Aa][Uu][Dd][Ii][Oo]/", "not": { "pattern": "^[Aa][Uu][Dd][Ii][Oo]/[Oo][Gg][Gg]\\s*(;|$)" } } }
+                },
+                "required": ["voice_note"]
+              }
+            ]
           }
         }
       ]
@@ -1049,7 +1070,20 @@
         "client_ref": { "type": ["string", "null"] }
       },
       "required": ["message_id", "to", "content"],
-      "additionalProperties": true
+      "additionalProperties": true,
+      "if": {
+        "properties": {
+          "content": {
+            "properties": { "type": { "const": "media" }, "view_once": { "const": true } },
+            "required": ["type", "view_once"]
+          }
+        },
+        "required": ["content"]
+      },
+      "then": {
+        "description": "a status is not something WhatsApp sends as view once",
+        "properties": { "to": { "properties": { "kind": { "not": { "const": "status" } } } } }
+      }
     },
     "command_message_edit": {
       "type": "object",

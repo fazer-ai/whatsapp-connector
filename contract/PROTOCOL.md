@@ -251,7 +251,7 @@ frames, but both sides have to agree on them, so they are part of the contract:
 | Key | Type | Owner | Meaning |
 |---|---|---|---|
 | `wa:meta` | HASH | connector | `protocol_min`, `protocol_max`, `event_shards`; a connector whose `event_shards` disagrees refuses to start |
-| `wa:instances`, `wa:instance:<inst>` | SET, HASH (PX 15s) | connector | live instances and what they advertise: `version`, `protocol_min`, `protocol_max`, `advertise_url`, `media_token`, and `calls`, `"true"` when the instance carries the voice of calls and `"false"` when it does not (see the calls conventions) |
+| `wa:instances`, `wa:instance:<inst>` | SET, HASH (PX 15s) | connector | live instances and what they advertise: `version`, `protocol_min`, `protocol_max`, `advertise_url`, `media_token`, and `calls`, `"true"` when the instance carries the voice of calls and `"false"` when it does not (see the calls conventions), and `view_once`, `"true"` when the instance knows the `view_once` of a file to send (see the conventions) |
 | `wa:handback:<sid>` | STRING (PX 30s, not renewed) | connector | the instance that holds a session's lease and has started giving it up. Written before the release, compared against the lease holder by the acquire, cleared by the release, and left to expire when the release never lands. A `session.wake` that arrives in that window is left pending rather than acknowledged, so a client can see up to one lease TTL of silence before the account is picked up |
 | `wa:owed-wake:<sid>` | HASH (PX 30s, not renewed) | connector | a `session.wake` acknowledged for an account some instance owns: `holder` names that instance, and the other fields are the wake to put back. The holder's release writes them to `wa:control` in the same step and deletes the key; a holder that keeps the account lets it expire. The release of an account its holder deleted drops it instead |
 | `wa:lease:<sid>` | STRING (PX 30s, renewed) | connector | which instance owns a session. It expires on its own, which is what lets an account whose owner died be taken over |
@@ -430,6 +430,34 @@ theirs, and the connector is always upgraded first.
   was given. Measured on a phone: the
   file WhatsApp recorded, forwarded back, and a 1280x720 video sent with the flag both
   played in the circle, the wider one cropped to it.
+- `view_once` on a file to send asks for WhatsApp's view once: the recipient opens it one
+  time. It is outbound only, and absent or false sends the file as an ordinary one.
+  - It goes on an image, a video or a voice note, with a `caption` where the kind takes
+    one. On a document, a sticker, an audio that is not a voice note or a `video_note` it
+    is refused with `invalid_payload`, and so is a voice note that is not opus in Ogg:
+    without the flag that one goes out as an ordinary audio file, and an ordinary audio
+    file is a permanent one. A send to a `status` is refused with `unsupported`, as every
+    file to a `newsletter` or a `broadcast` is.
+  - A `thumbnail` beside it is not sent. It is the same picture at a lower resolution, and
+    on the recipient's device it would outlive the file.
+  - `message.edit` of a message sent this way is refused with `unsupported`, caption
+    included, for the hour the connector remembers what it sent; WhatsApp takes no edit
+    after that. `message.revoke` deletes it like any other.
+  - **A connector older than the field ignores it and sends an ordinary file that stays in
+    the chat, and the reply is a success either way.** Nothing in the reply tells the two
+    apart, so a client reads `view_once` in the `wa:instance:<inst>` entries before it
+    sends, and sends only when every live instance says `"true"`: a session can move to any
+    instance of the fleet. An entry without the field is an instance older than it.
+  - The check is made before the command is queued, so **a rollback to an older connector
+    can still catch one in between**: a command left in the stream is run by whichever
+    instance takes the session next. A client reads the field at each send rather than
+    once, and gives the command a short `deadline`, past which it is not run; an operator
+    rolling back lets that deadline pass before the older instances start. An older
+    instance that starts under the same name within the 15 seconds a killed one's entry
+    lives also inherits the field with it.
+  - The connector asks for it and does not enforce it. The recipient's app is what opens
+    the file once, and every device linked to the recipient's account is sent the file,
+    where WhatsApp's own app on a phone was measured to send a linked device none.
 - A media message published with no `ref` is followed by `media.download_failed`, and
   `recoverable` on it is what says whether that is the end. False is every reason the
   file is not coming back -- the key lapsed, the bytes did not check out, the file is
@@ -522,7 +550,7 @@ own to list; `call.start` is refused the same way on a session that does not car
 |---|---|
 | `session.connect`, `session.status` | `connection_state`, which also carries `reachout_time_lock` and `new_chat_cap` where a connector reports them. This one does not fill either: whatsmeow exposes no WhatsApp Business messaging limit to fill them with |
 | `admin.ping` | `{ "inst": string, "version": string, "sessions": integer }` |
-| `message.send`, `message.edit`, `message.react` | `{ "message_id": string, "timestamp": timestamp_ms, "client_ref": string\|null }`. `message.react` is refused with `unsupported` on a channel, which names a post by a server id the contract has no field for. A `message.edit` whose `text` names a media message this connector sent corrects its caption: the file goes out again as it was sent, from coordinates the connector keeps for an hour after the send, nothing fetched or uploaded. A voice note, a video note, an audio file or a sticker carries no caption and the edit is refused with `unsupported`; The correction goes to the chat the file was sent to, whichever address the edit names, and an empty `text` removes the caption. A media `message.send` whose coordinates the connector cannot keep fails and puts nothing on the wire, so a redelivery can send it again. A message the connector does not keep -- sent before this was built, from the phone, or longer than the hour ago -- is corrected as the text it names, and when that message is a file WhatsApp ignores the correction and keeps the caption it had, though the edit is acknowledged |
+| `message.send`, `message.edit`, `message.react` | `{ "message_id": string, "timestamp": timestamp_ms, "client_ref": string\|null }`. `message.react` is refused with `unsupported` on a channel, which names a post by a server id the contract has no field for. A `message.edit` whose `text` names a media message this connector sent corrects its caption: the file goes out again as it was sent, from coordinates the connector keeps for an hour after the send, nothing fetched or uploaded. A voice note, a video note, an audio file or a sticker carries no caption and the edit is refused with `unsupported`, and so is one of a file sent with `view_once`; The correction goes to the chat the file was sent to, whichever address the edit names, and an empty `text` removes the caption. A media `message.send` whose coordinates the connector cannot keep fails and puts nothing on the wire, so a redelivery can send it again. A message the connector does not keep -- sent before this was built, from the phone, or longer than the hour ago -- is corrected as the text it names, and when that message is a file WhatsApp ignores the correction and keeps the caption it had, though the edit is acknowledged |
 | `message.revoke` | `null`. Refused with `unsupported` on a channel: WhatsApp answers the deletion without an error and leaves the post up, so reporting success would tell the client a post is gone while every follower still sees it |
 | `history.request` | `null`. The phone answers later, as `history.sync` events, and may never answer at all: the reply says the request went out, not that history is coming |
 | `message.download_media` | `media_ref`, fetchable from `url` until `expires_at`. The connector answers with a `connector_blob`, the same shape its events carry: what it hands back is a blob it just wrote, instance-local and time-bounded like any other |

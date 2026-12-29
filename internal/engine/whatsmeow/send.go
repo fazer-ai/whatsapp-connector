@@ -134,7 +134,14 @@ func (s *Session) send(ctx context.Context, command *protocol.Command) (json.Raw
 // caption changed: the store that would not take a note is a store a redelivery of the
 // send can try again, and a correction reported as done and never shown is not something
 // the client can find out about.
+//
+// Of a view-once file only the fact is kept. Its caption is never corrected (see
+// recaptioned), so the row has nothing to say but that the target is one, and the key that
+// opens the file is not something to leave in a store.
 func (s *Session) keepForItsCaption(ctx context.Context, to waTypes.JID, messageID string, message *waE2E.Message) error {
+	if isViewOnceEnvelope(message) {
+		message = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{}}
+	}
 	body, err := proto.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("encode the media message %s to keep it: %w", messageID, err)

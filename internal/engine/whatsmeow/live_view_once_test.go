@@ -144,10 +144,9 @@ func viewOnceImage(up *wm.UploadResponse, once bool) *waE2E.ImageMessage {
 // liveSendRaw uploads the file once per probe and sends whatever the probe builds out of
 // it, through whatsmeow directly.
 //
-// Directly, and not through `message.send`, because the contract has no way to say "seen
-// once" -- which is half of what #21 is about. Going around the connector's own outbound
-// path is the point here: this phase measures what WhatsApp delivers, not what this build
-// sends.
+// Directly, and not through `message.send`, which builds only one of the shapes measured
+// here. Going around the connector's own outbound path is the point: this phase measures
+// what WhatsApp delivers, not what this build sends.
 func liveSendRaw(
 	t *testing.T, from *Session, to waTypes.JID,
 	build func(*wm.UploadResponse) *waE2E.Message,

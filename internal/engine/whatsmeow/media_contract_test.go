@@ -39,6 +39,17 @@ func TestTheSchemaRefusesTheMediaFieldsTheConnectorRefuses(t *testing.T) {
 		"a voice note":                {"voice_note": true},
 		"a voice note with a caption": {"voice_note": true, "caption": "olha"},
 		"a video note":                {"video_note": true},
+		"view once":                   {"view_once": true},
+		"view once with a caption":    {"view_once": true, "caption": "olha"},
+		"view once left false":        {"view_once": false},
+		"a view-once voice note":      {"view_once": true, "voice_note": true},
+		"a view-once opus note":       {"view_once": true, "voice_note": true, "mime": "audio/ogg; codecs=opus"},
+		"a view-once mp3 note":        {"view_once": true, "voice_note": true, "mime": "audio/mpeg"},
+		"a view-once OGG note":        {"view_once": true, "voice_note": true, "mime": "audio/OGG; codecs=opus"},
+		"a view-once bare ogg note":   {"view_once": true, "voice_note": true, "mime": "Audio/Ogg"},
+		"a view-once MPEG note":       {"view_once": true, "voice_note": true, "mime": "Audio/MPEG"},
+		"a view-once oggx note":       {"view_once": true, "voice_note": true, "mime": "audio/oggx"},
+		"a view-once video note":      {"view_once": true, "video_note": true},
 	}
 	for _, kind := range protocol.AllMediaKinds {
 		for name, extra := range fields {

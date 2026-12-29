@@ -23,7 +23,8 @@
 //	go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveWatchAShare
 //	WAC_LIVE_TO=<number> go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveSend$
 //	WAC_LIVE_TO=<number> go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveSendMedia
-//	  (WAC_LIVE_FILE names the file; WAC_LIVE_VOICE=1 sends it as a voice note)
+//	  (WAC_LIVE_FILE names the file; WAC_LIVE_VOICE=1 sends it as a voice note;
+//	  WAC_LIVE_VIEW_ONCE=1 sends it to be opened once)
 //	WAC_LIVE_TO=<number> go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveSendLocation
 //	WAC_LIVE_TO=<number> go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveSendContacts
 //	go test -tags live -timeout 30m -v ./internal/engine/whatsmeow/ -run TestLiveLogout
@@ -1299,6 +1300,13 @@ func TestLiveSendMedia(t *testing.T) {
 	if captions[protocol.MediaKind(kind)] && os.Getenv("WAC_LIVE_VIDEO_NOTE") == "" {
 		content["caption"] = "conector nativo, fatia de saída"
 	}
+	// WAC_LIVE_VIEW_ONCE sends the file to be opened once: the built-in image, a video from
+	// WAC_LIVE_FILE, or a voice note with WAC_LIVE_VOICE. Only the recipient's phone can
+	// answer it, because a send that went out as an ordinary file reports the same success.
+	once := os.Getenv("WAC_LIVE_VIEW_ONCE") != ""
+	if once {
+		content["view_once"] = true
+	}
 	// WAC_LIVE_DURATION is how long the caller says an audio or a video runs. Worth being
 	// able to leave off as well as set: what a recipient does with a length it was not
 	// given is a question for a phone.
@@ -1316,6 +1324,9 @@ func TestLiveSendMedia(t *testing.T) {
 	}
 	sent := liveSendOne(t, session, to, content)
 	say("sent a %s (%d bytes) as %s -- check the recipient renders it, not just receives it", kind, len(file), sent)
+	if once {
+		say("it was sent as view once -- check the phone marks it with the 1, opens it, and refuses to open it again")
+	}
 }
 
 // TestLiveSendLocation and TestLiveSendContacts are the two bodies that carry no file.

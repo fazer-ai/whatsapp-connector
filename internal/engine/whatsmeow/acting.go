@@ -157,6 +157,11 @@ func recaptioned(body []byte, caption string) (*waE2E.Message, error) {
 		return nil, fmt.Errorf("decode a kept media message: %w", err)
 	}
 	switch {
+	case isViewOnceEnvelope(&message):
+		// The correction would be the whole file again, to somebody who may have opened it
+		// already, and WhatsApp's own clients offer no edit of one.
+		return nil, protocol.NewError(protocol.ErrorUnsupported,
+			"the message this edit names was sent as view once, and those are not edited")
 	case message.GetImageMessage() != nil:
 		message.ImageMessage.Caption = proto.String(caption)
 	case message.GetVideoMessage() != nil:

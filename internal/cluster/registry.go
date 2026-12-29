@@ -63,7 +63,11 @@ func (r *Registry) Announce(ctx context.Context, presence *Presence) error {
 		"protocol_max": presence.ProtocolMax,
 		"sessions":     presence.Sessions,
 		"calls":        strconv.FormatBool(presence.Calls),
-		"updated_at":   time.Now().UnixMilli(),
+		// Not a setting: every instance of this build carries it. What a client reads
+		// here is the absence, which is an instance that would ignore the `view_once` of a
+		// file and send it as one that stays in the chat.
+		"view_once":  "true",
+		"updated_at": time.Now().UnixMilli(),
 	}
 	if presence.AdvertiseURL != "" {
 		fields["advertise_url"] = presence.AdvertiseURL

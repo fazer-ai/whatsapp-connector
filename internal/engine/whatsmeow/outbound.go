@@ -81,6 +81,7 @@ type (
 		Caption   string             `json:"caption"`
 		VoiceNote bool               `json:"voice_note"`
 		VideoNote bool               `json:"video_note"`
+		ViewOnce  bool               `json:"view_once"`
 		Size      int64              `json:"size"`
 		Duration  uint32             `json:"duration"`
 		Width     uint32             `json:"width"`
@@ -197,6 +198,12 @@ func planBody(req *sendRequest, alongside *waE2E.ContextInfo, limit int64) (*waE
 		content, err := decodeBody[mediaContent](req.Content, body.Type)
 		if err != nil {
 			return nil, nil, err
+		}
+		if content.ViewOnce && req.To.Kind == protocol.AddressStatus {
+			// A status disappears by itself and WhatsApp offers no view once on one, so
+			// what its audience would make of the envelope is a guess.
+			return nil, nil, protocol.NewError(protocol.ErrorUnsupported,
+				"a status cannot be sent as view once")
 		}
 		plan, err := planMedia(&content, limit)
 		return nil, plan, err
@@ -534,8 +541,19 @@ func planMedia(content *mediaContent, limit int64) (*mediaPlan, error) {
 		return nil, protocol.NewError(protocol.ErrorInvalidPayload,
 			"no caption travels with a video note: send the text as its own message")
 	}
+	if content.ViewOnce && !opensOnce(content) {
+		// Never sent as the ordinary file it would otherwise be: the caller asked for one
+		// that does not stay, and nobody could take back one that did.
+		return nil, protocol.NewError(protocol.ErrorInvalidPayload,
+			"only an image, a video that is not a video note or a voice note goes out as view once")
+	}
 	address, err := fetchable(content.Ref)
 	if err != nil {
+		return nil, err
+	}
+	// With the type the caller stated, when it stated one. One it left out is known only
+	// from what the address serves, so mediaToSend asks again.
+	if err := voiceOpensOnce(content, mimeToSend(content, "")); err != nil {
 		return nil, err
 	}
 	// Both of the caller's own numbers: the contract carries a size on the content and
@@ -577,7 +595,37 @@ func planMedia(content *mediaContent, limit int64) (*mediaPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	if content.ViewOnce {
+		// The same picture at a lower resolution, which the recipient's device would keep
+		// after the file is gone. Dropped on the way in for the same reason: see mediaBody.
+		thumbnail = nil
+	}
 	return &mediaPlan{content: *content, address: address, thumbnail: thumbnail}, nil
+}
+
+// opensOnce reports whether WhatsApp has a view once for this body.
+func opensOnce(content *mediaContent) bool {
+	switch content.Kind {
+	case protocol.MediaImage:
+		return true
+	case protocol.MediaVideo:
+		return !content.VideoNote
+	case protocol.MediaAudio:
+		return content.VoiceNote
+	default:
+		return false
+	}
+}
+
+// voiceOpensOnce refuses a view-once voice note in a format that would go out as an
+// ordinary audio file: see renderMedia. That fallback keeps an ordinary note playable, and
+// here it would leave the recipient with a file that stays.
+func voiceOpensOnce(content *mediaContent, mimetype string) error {
+	if !content.ViewOnce || content.Kind != protocol.MediaAudio || playsAsVoiceNote(mimetype) {
+		return nil
+	}
+	return protocol.NewError(protocol.ErrorInvalidPayload,
+		fmt.Sprintf("a view-once voice note has to be opus in Ogg, and this is %q", mimetype))
 }
 
 // waveformSamples is how many amplitudes a voice note's bubble is drawn from. It is not a
@@ -660,6 +708,10 @@ func (s *Session) mediaToSend(
 		return nil, protocol.NewError(protocol.ErrorMediaTooLarge,
 			fmt.Sprintf("that file is %d bytes and this instance sends at most %d", file.size, s.sendLimit))
 	}
+	mimetype := mimeToSend(content, file.mime)
+	if err := voiceOpensOnce(content, mimetype); err != nil {
+		return nil, err
+	}
 
 	// Counted rather than trusted: a server that understates Content-Length, or sends
 	// none at all, would otherwise stream past the cap into a temporary file.
@@ -703,7 +755,35 @@ func (s *Session) mediaToSend(
 		return nil, err
 	}
 
-	return renderMedia(content, &uploaded, mimeToSend(content, file.mime), plan.thumbnail, animated, alongside), nil
+	message := renderMedia(content, &uploaded, mimetype, plan.thumbnail, animated, alongside)
+	if content.ViewOnce {
+		return viewOnceEnvelope(message), nil
+	}
+	return message, nil
+}
+
+// viewOnceEnvelope is a rendered file as WhatsApp's own clients send one to be opened
+// once: the leaf carries the flag and travels inside an envelope, and a voice note's
+// envelope is not the one an image and a video use. What rides along with the message, a
+// quote or the chat's timer, stays on the leaf.
+func viewOnceEnvelope(message *waE2E.Message) *waE2E.Message {
+	inside := &waE2E.FutureProofMessage{Message: message}
+	if voice := message.GetAudioMessage(); voice != nil {
+		voice.ViewOnce = proto.Bool(true)
+		return &waE2E.Message{ViewOnceMessageV2Extension: inside}
+	}
+	if image := message.GetImageMessage(); image != nil {
+		image.ViewOnce = proto.Bool(true)
+	}
+	if video := message.GetVideoMessage(); video != nil {
+		video.ViewOnce = proto.Bool(true)
+	}
+	return &waE2E.Message{ViewOnceMessageV2: inside}
+}
+
+// isViewOnceEnvelope reports whether a message is one viewOnceEnvelope built.
+func isViewOnceEnvelope(message *waE2E.Message) bool {
+	return message.GetViewOnceMessageV2() != nil || message.GetViewOnceMessageV2Extension() != nil
 }
 
 // webpHeader is how far into a file the animation flag can be: `RIFF`, the size, `WEBP`,
