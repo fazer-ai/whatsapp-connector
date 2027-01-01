@@ -1575,7 +1575,8 @@ func newEngine(
 		waEngine, err := meow.New(devices,
 			meow.Options{
 				DeviceName: cfg.DeviceName, Media: blobs, Queueing: queueing,
-				Version: meow.VersionOptions{Pinned: cfg.WAVersion, Refresh: cfg.WAVersionRefresh},
+				Version:   meow.VersionOptions{Pinned: cfg.WAVersion, Refresh: cfg.WAVersionRefresh},
+				LinkCards: cfg.LinkPreview,
 			}, log)
 		if err != nil {
 			if blobs.Calls != nil {

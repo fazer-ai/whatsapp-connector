@@ -89,6 +89,8 @@ func (s *Session) edit(ctx context.Context, command *protocol.Command) (json.Raw
 	if err != nil {
 		return nil, err
 	}
+	// The corrected text replaces the message whole, its card included.
+	corrected = s.withLinkCard(ctx, to, corrected)
 
 	client := s.current()
 	// The key BuildEdit puts together is `from_me: true` and nothing else, which is the

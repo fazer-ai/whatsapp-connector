@@ -17,6 +17,9 @@
 > but the sender's phone may still hold it, that same command asks the phone to upload it
 > again, and the failure that announced it says `recoverable` so a client knows to ask.
 >
+> A text with a link goes out with the card of the page it points at, its title, description
+> and picture, which this instance fetches (`WAC_LINK_PREVIEW`).
+>
 > Outbound, a media message names a URL this connector fetches, with whatever headers open
 > it, and streams to WhatsApp without holding the file in memory; a location goes out as a
 > pin with the name and the street beside it, and contacts as a card or a stack of them,
