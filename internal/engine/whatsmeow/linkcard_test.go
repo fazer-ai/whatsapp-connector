@@ -14,7 +14,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -45,6 +47,13 @@ func TestFirstLinkIsTheLinkAsWritten(t *testing.T) {
 		"veja https://x.com/maria_":                "https://x.com/maria_",
 		"_https://x.com/maria_":                    "https://x.com/maria",
 		"*_https://a.com/x_*":                      "https://a.com/x",
+		"*Acesse https://a.com/x*":                 "https://a.com/x",
+		"_oi_ https://x.com/maria_":                "https://x.com/maria_",
+		"maria_silva https://x.com/maria_":         "https://x.com/maria_",
+		"*oi\nhttps://a.com/x*":                    "https://a.com/x*",
+		"“https://a.com/x”":                        "https://a.com/x",
+		"https://a.com/x…":                         "https://a.com/x",
+		"https://a.com/x\u00a0agora":               "https://a.com/x",
 		"xhttps://a.com":                           "",
 		"ftp://a.com/x":                            "",
 		"<https://a.com/x>":                        "https://a.com/x",
@@ -347,6 +356,7 @@ func TestATextGoesOutWithoutACardThatCannotBeMade(t *testing.T) {
 	})
 	session.linkCardWait = 200 * time.Millisecond
 	for _, path := range []string{"/untitled", "/file", "/broken", "/silent", "/absent"} {
+		clear(session.linkCards.kept)
 		sendText(t.Context(), t, session, "phone", at+path)
 		if wired.message.GetConversation() != at+path || wired.message.ExtendedTextMessage != nil {
 			t.Errorf("%s: sent %v", path, wired.message)
@@ -475,5 +485,53 @@ func TestAPictureWaitsItsTurnOnlyAsLongAsItsCard(t *testing.T) {
 		if _, err := cards.drawn(t.Context(), pictureOf(t, 10, 10)); err != nil {
 			t.Fatalf("with the turn free: %v", err)
 		}
+	}
+}
+
+// A campaign sends one link to many people, and the sends behind each other have their
+// deadlines running: the page is waited for once, whether it answers or not.
+func TestAPageIsAskedOncePerWhile(t *testing.T) {
+	t.Parallel()
+
+	var good, silent atomic.Int32
+	session, wired, _, at := site(t, map[string]http.HandlerFunc{
+		"/good": func(w http.ResponseWriter, r *http.Request) {
+			good.Add(1)
+			htmlPage("<title>T</title>")(w, r)
+		},
+		"/silent/": func(_ http.ResponseWriter, r *http.Request) {
+			silent.Add(1)
+			<-r.Context().Done()
+		},
+	})
+	for range 3 {
+		sendText(t.Context(), t, session, "phone", at+"/good")
+		if wired.message.GetExtendedTextMessage().GetTitle() != "T" {
+			t.Fatalf("sent %v", wired.message)
+		}
+	}
+	session.linkCardWait = 100 * time.Millisecond
+	for _, page := range []string{"/silent/a", "/silent/b"} {
+		sendText(t.Context(), t, session, "phone", at+page)
+	}
+	if good.Load() != 1 || silent.Load() != 1 {
+		t.Errorf("asked the good page %d times and the silent site %d, want once each", good.Load(), silent.Load())
+	}
+}
+
+func TestKeptCardsAreBoundedAndForgotten(t *testing.T) {
+	t.Parallel()
+
+	cards := newLinkCards()
+	cards.keep("first", keptCard{err: errNoCard}, time.Minute)
+	for i := range maxKeptCards {
+		cards.keep(strconv.Itoa(i), keptCard{err: errNoCard}, time.Hour)
+	}
+	if _, ok := cards.recall("first"); ok || len(cards.kept) != maxKeptCards {
+		t.Errorf("kept %d cards, the first among them: %v", len(cards.kept), ok)
+	}
+	cards.keep("0", keptCard{err: errNoCard}, -time.Second)
+	if _, ok := cards.recall("0"); ok {
+		t.Error("an answer past its time was used")
 	}
 }

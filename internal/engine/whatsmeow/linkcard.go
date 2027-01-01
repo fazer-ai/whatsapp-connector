@@ -18,8 +18,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	wm "go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
@@ -44,7 +46,14 @@ const (
 	// linkCardBudget is the most a send waits for its card, the page, the picture and the
 	// picture's upload together. The session sends one message at a time, so this is also
 	// what a link to a dead site costs the messages behind it.
-	linkCardBudget = 6 * time.Second
+	linkCardBudget = 4 * time.Second
+	// A page is asked about once for as long as its answer is kept, which is what makes a
+	// campaign that sends one link to many people wait for it once: a send that waits holds
+	// up the ones behind it, whose deadlines are already running. One that failed is asked
+	// again sooner.
+	cardKept     = 5 * time.Minute
+	failureKept  = time.Minute
+	maxKeptCards = 32
 	// maxPageBytes is how much of a page is read looking for its head.
 	maxPageBytes = 2 << 20
 	// maxPictureBytes and maxPicturePixels bound the picture: the first what is
@@ -105,7 +114,7 @@ func (s *Session) withLinkCard(ctx context.Context, to waTypes.JID, message *waE
 
 	building, cancel := context.WithTimeout(ctx, linkCardWait(ctx, s.linkCardWait))
 	defer cancel()
-	page, err := s.linkCards.describe(building, link)
+	card, err := s.linkCards.of(building, link)
 	if err != nil {
 		// Neither the link nor the library's own wording, which repeats it: a link is part
 		// of what somebody wrote.
@@ -114,12 +123,12 @@ func (s *Session) withLinkCard(ctx context.Context, to waTypes.JID, message *waE
 	}
 
 	text.MatchedText = proto.String(link)
-	text.Title = proto.String(page.title)
-	if page.description != "" {
-		text.Description = proto.String(page.description)
+	text.Title = proto.String(card.title)
+	if card.description != "" {
+		text.Description = proto.String(card.description)
 	}
-	if picture := s.linkCards.picture(building, page.pictures); picture != nil {
-		s.drawCard(building, text, picture)
+	if card.picture != nil {
+		s.drawCard(building, text, card.picture)
 	}
 	return &waE2E.Message{ExtendedTextMessage: text}
 }
@@ -182,8 +191,9 @@ func whyNoCard(err error) string {
 }
 
 // linkPattern is a link written out with its scheme. A bare domain is left alone: read as
-// a link, every abbreviation with a dot in it would be looked up.
-var linkPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(https?://[^\s<>"]+)`)
+// a link, every abbreviation with a dot in it would be looked up. It ends at any space or
+// quotation mark, not only the ASCII ones.
+var linkPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(https?://[^\s\p{Z}\p{Cf}<>"“”„‘’«»…]+)`)
 
 // firstLink is the first link in a text, exactly as it is written there, or "".
 //
@@ -200,21 +210,18 @@ func firstLink(text string) string {
 	return ""
 }
 
-// formattingMarks are the characters WhatsApp formats a text with.
-const formattingMarks = "*_~`"
-
 // withoutTrailingPunctuation drops what belongs to the sentence and not to the link: the
 // full stop after it, a closing bracket that was opened before it, and a formatting mark
-// that was too. One that was not is the link's own: a profile's name may end in `_`, and
+// still open when the link starts. One that was not is the link's own: a profile's name may end in `_`, and
 // without it the address is somebody else's.
 func withoutTrailingPunctuation(link, before string) string {
-	opened := before[len(strings.TrimRight(before, formattingMarks)):]
+	line := before[strings.LastIndexByte(before, '\n')+1:]
 	for link != "" {
 		last := link[len(link)-1]
 		switch last {
 		case '.', ',', ';', ':', '!', '?', '\'':
 		case '*', '_', '~', '`':
-			if !strings.Contains(opened, string(last)) {
+			if !leftOpen(line, rune(last)) {
 				return link
 			}
 		case ')', ']', '}':
@@ -230,6 +237,34 @@ func withoutTrailingPunctuation(link, before string) string {
 	return link
 }
 
+// leftOpen reports whether a formatting mark is still open at the end of this part of a
+// line. One opens before a word and closes after one; inside a word it is a character.
+func leftOpen(line string, mark rune) bool {
+	open := false
+	runes := []rune(line)
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	for i, r := range runes {
+		if r != mark {
+			continue
+		}
+		// What follows the line's end is the link.
+		before, after := ' ', 'h'
+		if i > 0 {
+			before = runes[i-1]
+		}
+		if i < len(runes)-1 {
+			after = runes[i+1]
+		}
+		switch {
+		case open:
+			open = unicode.IsSpace(before) || word(after)
+		default:
+			open = !word(before) && !unicode.IsSpace(after)
+		}
+	}
+	return open
+}
+
 // linkCards fetches what a card is made of.
 type linkCards struct {
 	client *http.Client
@@ -239,6 +274,83 @@ type linkCards struct {
 	// the whole instance: each holds its pixels several times over in memory, and sessions
 	// that send links at the same moment would hold that much each.
 	drawing chan struct{}
+
+	mu sync.Mutex
+	// kept is what was last learned, by link, and by site for one that did not answer.
+	kept map[string]keptCard
+}
+
+// linkCard is a card ready to go out.
+type linkCard struct {
+	title, description string
+	picture            *cardPicture
+}
+
+type keptCard struct {
+	card  *linkCard
+	err   error
+	until time.Time
+}
+
+// of is the card for a link: the one kept from the last time, or a new one. A site that
+// did not answer is not asked about its other pages either until its failure is forgotten.
+func (c *linkCards) of(ctx context.Context, link string) (*linkCard, error) {
+	site := ""
+	if address, err := url.Parse(link); err == nil {
+		site = strings.ToLower(address.Host)
+	}
+	for _, key := range []string{link, site} {
+		if kept, ok := c.recall(key); ok {
+			return kept.card, kept.err
+		}
+	}
+	page, err := c.describe(ctx, link)
+	switch {
+	case errors.Is(err, context.Canceled):
+		// The send was called off, which says nothing about the page.
+		return nil, err
+	case errors.Is(err, errNoCard):
+		c.keep(link, keptCard{err: err}, failureKept)
+		return nil, err
+	case err != nil:
+		c.keep(site, keptCard{err: err}, failureKept)
+		return nil, err
+	}
+	card := &linkCard{title: page.title, description: page.description, picture: c.picture(ctx, page.pictures)}
+	lasts := cardKept
+	if card.picture == nil && len(page.pictures) > 0 {
+		lasts = failureKept
+	}
+	c.keep(link, keptCard{card: card}, lasts)
+	return card, nil
+}
+
+func (c *linkCards) recall(key string) (keptCard, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept, ok := c.kept[key]
+	return kept, ok && time.Now().Before(kept.until)
+}
+
+// keep remembers an answer, in the place of the one closest to being forgotten when there
+// are too many.
+func (c *linkCards) keep(key string, answer keptCard, lasts time.Duration) {
+	answer.until = time.Now().Add(lasts)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.kept == nil {
+		c.kept = make(map[string]keptCard, maxKeptCards)
+	}
+	if _, ok := c.kept[key]; !ok && len(c.kept) >= maxKeptCards {
+		oldest := ""
+		for other := range c.kept {
+			if oldest == "" || c.kept[other].until.Before(c.kept[oldest].until) {
+				oldest = other
+			}
+		}
+		delete(c.kept, oldest)
+	}
+	c.kept[key] = answer
 }
 
 // newLinkCards is the one sessions use, which only reaches the public internet.
