@@ -58,6 +58,9 @@ type Options struct {
 	// Version is how the WhatsApp Web version sessions dial with is chosen. The zero
 	// value is whatsmeow's compiled-in one and no fetching.
 	Version VersionOptions
+	// LinkCards is whether a text with a link goes out with the card of the page it
+	// points at, which takes this instance fetching that page.
+	LinkCards bool
 }
 
 // Queueing is how the engine reports its own back pressure to whoever is measuring.
@@ -84,7 +87,10 @@ type Engine struct {
 	media    MediaOptions
 	queueing Queueing
 	version  *versionSource
-	log      zerolog.Logger
+	// linkCards is shared by the sessions, which ask it about different pages. Nil when
+	// Options.LinkCards is off.
+	linkCards *linkCards
+	log       zerolog.Logger
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -138,13 +144,18 @@ func New(container *store.Container, opts Options, log zerolog.Logger) (*Engine,
 	}
 	version := newVersionSource(opts.Version, log)
 	version.start()
+	var cards *linkCards
+	if opts.LinkCards {
+		cards = newLinkCards()
+	}
 	return &Engine{
-		store:    container,
-		media:    opts.Media,
-		queueing: opts.Queueing,
-		version:  version,
-		log:      log,
-		sessions: make(map[string]*Session),
+		linkCards: cards,
+		store:     container,
+		media:     opts.Media,
+		queueing:  opts.Queueing,
+		version:   version,
+		log:       log,
+		sessions:  make(map[string]*Session),
 	}, nil
 }
 
@@ -246,6 +257,7 @@ func (e *Engine) Open(ctx context.Context, sid string) (engine.Session, error) {
 	session := newSession(ctx, sid, newClient(device, wa), scoped, e.media, e.queueing, e.log, wa)
 	// Set before anything can dial: the handshake payload reads it on every connect.
 	session.waVersion = e.version
+	session.linkCards = e.linkCards
 	if err := session.standOnWhatWasAsked(ctx); err != nil {
 		_ = session.Close()
 		return nil, fmt.Errorf("whatsmeow: open %s: %w", sid, err)

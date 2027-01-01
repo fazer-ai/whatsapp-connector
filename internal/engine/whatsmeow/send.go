@@ -106,6 +106,8 @@ func (s *Session) send(ctx context.Context, command *protocol.Command) (json.Raw
 		if err := s.keepForItsCaption(ctx, to, req.MessageID, message); err != nil {
 			return nil, err
 		}
+	} else {
+		message = s.withLinkCard(ctx, to, message)
 	}
 
 	sent, err := s.putOnTheWire(ctx, to, req.MessageID, message)

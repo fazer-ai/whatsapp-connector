@@ -68,9 +68,11 @@ type Config struct {
 	// MediaFetchHosts is the hosts a file to send may be fetched from (#31). Empty is
 	// any host, which is what an instance that never set it has always done.
 	MediaFetchHosts meow.FetchHosts
-	LogLevel        string
-	LeaseTTL        time.Duration
-	Heartbeat       time.Duration
+	// LinkPreview is whether a text with a link is sent with the card of its page.
+	LinkPreview bool
+	LogLevel    string
+	LeaseTTL    time.Duration
+	Heartbeat   time.Duration
 	// ClaimMinIdle is how long a command has to sit unacknowledged before another
 	// instance takes it over. It bounds how long a session stays unowned after the
 	// instance that woke it died, and it has to stay comfortably above the time a
@@ -200,6 +202,10 @@ func LoadConfig(hostname string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	linkPreview, err := envBool("WAC_LINK_PREVIEW", true)
+	if err != nil {
+		return Config{}, err
+	}
 	var waVersion meow.WAVersion
 	if raw := envString("WAC_WA_VERSION", ""); raw != "" {
 		if waVersion, err = meow.ParseVersion(raw); err != nil {
@@ -245,6 +251,7 @@ func LoadConfig(hostname string) (Config, error) {
 		MediaBlockSize:  mediaBlockSize,
 		MediaSendMax:    mediaSendMax,
 		MediaFetchHosts: mediaFetchHosts,
+		LinkPreview:     linkPreview,
 		LogLevel:        envString("WAC_LOG_LEVEL", "info"),
 		LeaseTTL:        leaseTTL,
 		Heartbeat:       heartbeat,
@@ -486,6 +493,18 @@ func envInt(name string, fallback int) (int, error) {
 	value, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("app: %s is not a number: %q", name, raw)
+	}
+	return value, nil
+}
+
+func envBool(name string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("app: %s must be true or false, got %q", name, raw)
 	}
 	return value, nil
 }

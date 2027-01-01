@@ -290,6 +290,11 @@ type Session struct {
 	retrieve   func(ctx context.Context, address string, headers map[string]string) (source, error)
 	uploadFile func(context.Context, *wm.Client, wm.MediaType, io.Reader) (wm.UploadResponse, error)
 
+	// linkCards builds the card under a text with a link, and nil when this instance does
+	// not build them: see Options.LinkCards. linkCardWait is how long a send waits for one.
+	linkCards    *linkCards
+	linkCardWait time.Duration
+
 	// deliver hands a built message to WhatsApp. A field for the same reason again, and
 	// for one more: what a command decides to put on the wire -- the body, the key that
 	// names another message, the stanza id a retry has to arrive under -- is only
@@ -947,6 +952,7 @@ func newSession(
 		historyReplayBudget: historyReplayBudget,
 		sending:             make(chan struct{}, 1),
 		uploadWait:          uploadTimeout,
+		linkCardWait:        linkCardBudget,
 		callMedia:           blobs.Calls,
 	}
 	s.route.notify = s.proxyOutcome
