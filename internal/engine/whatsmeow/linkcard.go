@@ -49,9 +49,9 @@ const (
 	maxPageBytes = 2 << 20
 	// maxPictureBytes and maxPicturePixels bound the picture: the first what is
 	// downloaded, the second what decoding it allocates, which a small file can make
-	// arbitrarily large.
+	// arbitrarily large. The second is a little over a 4K frame.
 	maxPictureBytes  = 5 << 20
-	maxPicturePixels = 16_000_000
+	maxPicturePixels = 9_000_000
 	// inlineSide is the longest side of the thumbnail inside the message, which is drawn
 	// while the uploaded one is fetched. uploadedSide is the longest side of that one, and
 	// largeCardWidth the width from which a picture is worth a large card at all.
@@ -146,22 +146,14 @@ func linkCardWait(ctx context.Context, budget time.Duration) time.Duration {
 }
 
 // drawCard puts the picture on the card: a thumbnail inside the message, and the larger
-// one uploaded beside it when the picture is big enough to fill a large card. One that does
-// not upload leaves the card with the thumbnail it already has.
-func (s *Session) drawCard(ctx context.Context, text *waE2E.ExtendedTextMessage, picture image.Image) {
-	inline, _, err := scaledJPEG(picture, inlineSide)
-	if err != nil {
+// one uploaded beside it when there is one. One that does not upload leaves the card with
+// the thumbnail it already has.
+func (s *Session) drawCard(ctx context.Context, text *waE2E.ExtendedTextMessage, picture *cardPicture) {
+	text.JPEGThumbnail = picture.inline
+	if picture.large == nil {
 		return
 	}
-	text.JPEGThumbnail = inline
-	if picture.Bounds().Dx() < largeCardWidth {
-		return
-	}
-	large, size, err := scaledJPEG(picture, uploadedSide)
-	if err != nil {
-		return
-	}
-	uploaded, err := s.upload(ctx, wm.MediaLinkThumbnail, bytes.NewReader(large))
+	uploaded, err := s.upload(ctx, wm.MediaLinkThumbnail, bytes.NewReader(picture.large))
 	if err != nil {
 		s.log.Debug().Err(err).Msg("a link's card goes out with its small picture only")
 		return
@@ -171,8 +163,8 @@ func (s *Session) drawCard(ctx context.Context, text *waE2E.ExtendedTextMessage,
 	text.ThumbnailEncSHA256 = uploaded.FileEncSHA256
 	text.MediaKey = uploaded.MediaKey
 	text.MediaKeyTimestamp = proto.Int64(time.Now().Unix())
-	text.ThumbnailWidth = proto.Uint32(uint32(size.X))  //nolint:gosec // at most uploadedSide
-	text.ThumbnailHeight = proto.Uint32(uint32(size.Y)) //nolint:gosec // at most uploadedSide
+	text.ThumbnailWidth = proto.Uint32(uint32(picture.size.X))  //nolint:gosec // at most uploadedSide
+	text.ThumbnailHeight = proto.Uint32(uint32(picture.size.Y)) //nolint:gosec // at most uploadedSide
 }
 
 // whyNoCard is the reason in words of this connector's own.
@@ -191,15 +183,15 @@ func whyNoCard(err error) string {
 
 // linkPattern is a link written out with its scheme. A bare domain is left alone: read as
 // a link, every abbreviation with a dot in it would be looked up.
-var linkPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"]+`)
+var linkPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(https?://[^\s<>"]+)`)
 
 // firstLink is the first link in a text, exactly as it is written there, or "".
 //
 // Exactly, because the recipient's client finds the link the card belongs to by looking
 // for this string in the text.
 func firstLink(text string) string {
-	for _, found := range linkPattern.FindAllString(text, -1) {
-		link := withoutTrailingPunctuation(found)
+	for _, found := range linkPattern.FindAllStringSubmatchIndex(text, -1) {
+		link := withoutTrailingPunctuation(text[found[2]:found[3]], text[:found[2]])
 		// A link with credentials in it is not shown to the site it names by this side.
 		if parsed, err := url.Parse(link); err == nil && parsed.Hostname() != "" && parsed.User == nil {
 			return link
@@ -208,14 +200,23 @@ func firstLink(text string) string {
 	return ""
 }
 
+// formattingMarks are the characters WhatsApp formats a text with.
+const formattingMarks = "*_~`"
+
 // withoutTrailingPunctuation drops what belongs to the sentence and not to the link: the
-// full stop after it, WhatsApp's own formatting marks around it, and a closing bracket
-// that was opened before it.
-func withoutTrailingPunctuation(link string) string {
+// full stop after it, a closing bracket that was opened before it, and a formatting mark
+// that was too. One that was not is the link's own: a profile's name may end in `_`, and
+// without it the address is somebody else's.
+func withoutTrailingPunctuation(link, before string) string {
+	opened := before[len(strings.TrimRight(before, formattingMarks)):]
 	for link != "" {
 		last := link[len(link)-1]
 		switch last {
-		case '.', ',', ';', ':', '!', '?', '\'', '*', '_', '~', '`':
+		case '.', ',', ';', ':', '!', '?', '\'':
+		case '*', '_', '~', '`':
+			if !strings.Contains(opened, string(last)) {
+				return link
+			}
 		case ')', ']', '}':
 			opening := map[byte]string{')': "(", ']': "[", '}': "{"}[last]
 			if strings.Count(link, opening) >= strings.Count(link, string(last)) {
@@ -234,11 +235,19 @@ type linkCards struct {
 	client *http.Client
 	// oembed is where a YouTube video is asked about.
 	oembed string
+	// drawing is the turn a picture waits for to be decoded and scaled. One at a time for
+	// the whole instance: each holds its pixels several times over in memory, and sessions
+	// that send links at the same moment would hold that much each.
+	drawing chan struct{}
 }
 
 // newLinkCards is the one sessions use, which only reaches the public internet.
 func newLinkCards() *linkCards {
-	return &linkCards{client: &http.Client{Transport: linkTransport, CheckRedirect: followingALink}, oembed: youtubeOEmbed}
+	return &linkCards{
+		client:  &http.Client{Transport: linkTransport, CheckRedirect: followingALink},
+		oembed:  youtubeOEmbed,
+		drawing: make(chan struct{}, 1),
+	}
 }
 
 // linkTransport is what a link's page and picture are fetched over.
@@ -491,17 +500,29 @@ func (c *linkCards) describeVideo(ctx context.Context, link string) (*linkPage, 
 	return page, nil
 }
 
+// cardPicture is a page's picture in the two sizes a card carries it in.
+type cardPicture struct {
+	inline []byte
+	// large is nil for a picture too small to fill a large card, and size is large's.
+	large []byte
+	size  image.Point
+}
+
 // picture is the first of these addresses that answers a picture, or nil.
-func (c *linkCards) picture(ctx context.Context, addresses []string) image.Image {
+func (c *linkCards) picture(ctx context.Context, addresses []string) *cardPicture {
 	for _, address := range addresses {
-		if picture, err := c.fetchPicture(ctx, address); err == nil {
+		raw, err := c.fetchPicture(ctx, address)
+		if err != nil {
+			continue
+		}
+		if picture, err := c.drawn(ctx, raw); err == nil {
 			return picture
 		}
 	}
 	return nil
 }
 
-func (c *linkCards) fetchPicture(ctx context.Context, address string) (image.Image, error) {
+func (c *linkCards) fetchPicture(ctx context.Context, address string) ([]byte, error) {
 	answer, err := c.get(ctx, address, func(mediatype string) bool { return strings.HasPrefix(mediatype, "image/") })
 	if err != nil {
 		return nil, err
@@ -514,22 +535,53 @@ func (c *linkCards) fetchPicture(ctx context.Context, address string) (image.Ima
 	if len(raw) > maxPictureBytes {
 		return nil, errNoCard
 	}
+	return raw, nil
+}
+
+// drawn is a picture file in the sizes of a card, once its turn comes: see
+// linkCards.drawing. The work itself does not stop halfway, so the time left is asked
+// before each part of it.
+func (c *linkCards) drawn(ctx context.Context, raw []byte) (*cardPicture, error) {
 	// The size is asked before the pixels are: see maxPicturePixels.
 	size, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || size.Width <= 0 || size.Height <= 0 || size.Width > maxPicturePixels/size.Height {
 		return nil, errNoCard
 	}
+	select {
+	case c.drawing <- struct{}{}:
+		defer func() { <-c.drawing }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait to draw a link's picture: %w", ctx.Err())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("draw a link's picture: %w", err)
+	}
 	picture, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, errNoCard
 	}
-	return picture, nil
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("draw a link's picture: %w", err)
+	}
+	var made cardPicture
+	if size.Width >= largeCardWidth {
+		// The small one is drawn from the large one, which has all the detail it can show.
+		large := scaled(picture, uploadedSide)
+		if made.large, err = encoded(large); err != nil {
+			return nil, err
+		}
+		picture, made.size = large, large.Bounds().Size()
+	}
+	if made.inline, err = encoded(scaled(picture, inlineSide)); err != nil {
+		return nil, err
+	}
+	return &made, nil
 }
 
-// scaledJPEG is a picture as a JPEG with no side longer than this, and its size. A smaller
-// one is not enlarged. Drawn over white, which is what a transparent logo is made for;
-// JPEG has no transparency and would show it on black.
-func scaledJPEG(picture image.Image, side int) ([]byte, image.Point, error) {
+// scaled is a picture with no side longer than this. A smaller one is not enlarged. Drawn
+// over white, which is what a transparent logo is made for; JPEG has no transparency and
+// would show it on black.
+func scaled(picture image.Image, side int) image.Image {
 	from := picture.Bounds()
 	size := from.Size()
 	if longest := max(size.X, size.Y); longest > side {
@@ -538,11 +590,15 @@ func scaledJPEG(picture image.Image, side int) ([]byte, image.Point, error) {
 	canvas := image.NewRGBA(image.Rectangle{Max: size})
 	draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
 	draw.CatmullRom.Scale(canvas, canvas.Bounds(), picture, from, draw.Over, nil)
+	return canvas
+}
+
+func encoded(picture image.Image) ([]byte, error) {
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: 80}); err != nil {
-		return nil, image.Point{}, fmt.Errorf("encode a link's picture: %w", err)
+	if err := jpeg.Encode(&out, picture, &jpeg.Options{Quality: 80}); err != nil {
+		return nil, fmt.Errorf("encode a link's picture: %w", err)
 	}
-	return out.Bytes(), size, nil
+	return out.Bytes(), nil
 }
 
 // cardText is a page's text as a card carries it: on one line, no longer than this many

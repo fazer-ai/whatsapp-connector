@@ -42,6 +42,10 @@ func TestFirstLinkIsTheLinkAsWritten(t *testing.T) {
 		"https://a.com/x\nhttps://b.com":           "https://a.com/x",
 		"https://user:pass@localhost https://b.co": "https://b.co",
 		"https://":                                 "",
+		"veja https://x.com/maria_":                "https://x.com/maria_",
+		"_https://x.com/maria_":                    "https://x.com/maria",
+		"*_https://a.com/x_*":                      "https://a.com/x",
+		"xhttps://a.com":                           "",
 		"ftp://a.com/x":                            "",
 		"<https://a.com/x>":                        "https://a.com/x",
 	} {
@@ -208,7 +212,7 @@ func site(t *testing.T, pages map[string]http.HandlerFunc) (*Session, *wire, *up
 	t.Cleanup(server.Close)
 	session.linkCards = &linkCards{
 		client: &http.Client{CheckRedirect: followingALink, Transport: &http.Transport{DisableKeepAlives: true}},
-		oembed: server.URL + "/oembed",
+		oembed: server.URL + "/oembed", drawing: make(chan struct{}, 1),
 	}
 	session.linkCardWait = 5 * time.Second
 	return session, wired, sent, server.URL
@@ -452,6 +456,24 @@ func TestSessionsMakeCardsWhenTheInstanceDoes(t *testing.T) {
 		}
 		if err := waEngine.Close(); err != nil {
 			t.Errorf("Close: %v", err)
+		}
+	}
+}
+
+func TestAPictureWaitsItsTurnOnlyAsLongAsItsCard(t *testing.T) {
+	t.Parallel()
+
+	cards := newLinkCards()
+	cards.drawing <- struct{}{}
+	short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := cards.drawn(short, pictureOf(t, 10, 10)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("with the turn taken: %v", err)
+	}
+	<-cards.drawing
+	for range 2 {
+		if _, err := cards.drawn(t.Context(), pictureOf(t, 10, 10)); err != nil {
+			t.Fatalf("with the turn free: %v", err)
 		}
 	}
 }
